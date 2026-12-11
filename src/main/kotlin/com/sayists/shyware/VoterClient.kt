@@ -20,7 +20,8 @@ import java.util.concurrent.ConcurrentHashMap
 data class LedgerBallot(val ballotId: String, val choices: List<String>, val voterPubKeyHash: String, val superseded: Boolean)
 
 /** A browser waiting for this app's approval. */
-data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long)
+/** `browserKey`: the key the browser's delegated credential is sealed to; null from an older web app. */
+data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long, val browserKey: String? = null)
 
 /** What the relay granted a browser this phone approved. */
 data class BrowserApproval(val writeOnly: Boolean, val approvedUntil: Long, val allowedActions: List<String>)
@@ -242,7 +243,11 @@ class VoterClient(
 
     suspend fun pendingBrowsers(): List<PendingBrowser> {
         val list = JSONObject(String(postRaw("/web-sessions/pending", "{}".toByteArray(), null))).optJSONArray("sessions") ?: JSONArray()
-        return List(list.length()) { i -> list.getJSONObject(i).run { PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at")) } }
+        return List(list.length()) { i ->
+            list.getJSONObject(i).run {
+                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"), optString("browser_key").takeIf { it.isNotEmpty() })
+            }
+        }
     }
 
     /**
@@ -250,13 +255,30 @@ class VoterClient(
      * device's attested presence verdict: outside the restricted regions the
      * browser may vote and change votes; inside, it may only vote, write-only.
      */
-    suspend fun approveBrowser(sessionId: String, code: String): BrowserApproval {
+    suspend fun approveBrowser(sessionId: String, code: String, browserKey: String? = null): BrowserApproval {
         val body = JSONObject().put("session_id", sessionId).put("code", code)
+        delegatedCredential(sessionId, browserKey)?.let { body.put("credential", it) }
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
         val bytes = body.toString().toByteArray()
         val out = JSONObject(String(postRaw("/web-sessions/approve", bytes, attestation?.invoke(bytes))))
         val actions = out.optJSONArray("allowed_actions") ?: JSONArray()
         return BrowserApproval(out.optBoolean("write_only"), out.optLong("approved_until"), List(actions.length()) { actions.getString(it) })
+    }
+
+    /**
+     * The browser borrows this phone's verification instead of scanning: a
+     * credential from the enclave that ends with the approval, sealed to the
+     * browser's key (BrowserDelegation). Null, and the browser verifies on its
+     * own, when it sent no key or this phone isn't enrolled.
+     */
+    private suspend fun delegatedCredential(sessionId: String, browserKey: String?): String? {
+        if (browserKey == null || BrowserDelegation.browserKey(browserKey) == null) return null
+        val device = device() ?: return null
+        val client = enclave ?: return null
+        return runCatching {
+            val until = EnclaveClient.timestamp(java.util.Date(System.currentTimeMillis() + BROWSER_DELEGATION_MS))
+            BrowserDelegation.seal(browserKey, sessionId, client.delegate(userId, device, until))
+        }.getOrNull()
     }
 
     suspend fun denyBrowser(sessionId: String) {
@@ -295,6 +317,9 @@ class VoterClient(
     companion object {
         /** Typical standard Play Integrity token size, for decoy placeholders. */
         const val PLACEHOLDER_TOKEN_BYTES = 1100
+
+        /** A browser's borrowed credential lasts as long as the relay's longest approval (an hour). */
+        const val BROWSER_DELEGATION_MS = 60L * 60 * 1000
 
         fun ownBallot(votes: List<LedgerBallot>, publicKeyHex: String, pollId: String): LedgerBallot? {
             val commitment = ballotOwnerCommitment(publicKeyHex, pollId)

@@ -53,6 +53,21 @@ class EnclaveClient(
         return signature to out.getString("identity_hash")
     }
 
+    /**
+     * POST /device-secret/delegate: a credential under this device's
+     * verification for a browser it approves, ending at `expiresAt` (at most
+     * an hour away). Returns the enclave's response fields for sealing.
+     */
+    suspend fun delegate(userId: String, device: EnrolledDevice, expiresAt: String): Map<String, String> {
+        val timestamp = timestamp()
+        val mac = mac(device.secretHex, listOf("shyware-device-delegate-request-v1", userId, device.deviceId, expiresAt, timestamp))
+        val out = post("/device-secret/delegate", mapOf(
+            "user_id" to userId, "device_id" to device.deviceId, "identity_key" to device.identityKeyHex,
+            "expires_at" to expiresAt, "timestamp" to timestamp, "mac" to mac,
+        ))
+        return listOf("device_id", "secret_hex", "identity_key_hex", "expires_at").associateWith { out.getString(it) }
+    }
+
     /** POST /participation-stamp: an "I voted" stamp naming neither account nor ballot; null if not counted. */
     suspend fun participationStamp(userId: String, device: EnrolledDevice, pollId: String): String? {
         val timestamp = timestamp()
