@@ -44,6 +44,8 @@ dependencies {
     implementation("com.google.android.play:integrity:1.3.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Ed25519 ballot keys and HPKE for Oblivious HTTP: native only from API 33.
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

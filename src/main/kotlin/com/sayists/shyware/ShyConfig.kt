@@ -49,6 +49,10 @@ data class IdentityConfig(
     @SerialName("recommended_idv") val recommendedIdv: String? = null,
     @SerialName("kyc_required") val kycRequired: Boolean = false,
     @SerialName("byoid_policy") val byoidPolicy: String? = null,
+    /** This deployment's IDV attestation enclave (EnclaveClient). */
+    @SerialName("attestation_service_base_url") val attestationServiceBaseUrl: String? = null,
+    /** The enclave's Oblivious HTTP key configuration; requests are sealed to it. */
+    @SerialName("attestation_service_ohttp_key_config_hex") val attestationServiceOhttpKeyConfigHex: String? = null,
 )
 
 @Serializable
@@ -83,6 +87,11 @@ data class DeploymentConfig(
     @SerialName("posture_endpoint") val postureEndpoint: String? = null,
     /** Whether users in non-hostile contexts may set their own posture preference. */
     @SerialName("allow_user_posture_override") val allowUserPostureOverride: Boolean = false,
+    /** "cover_traffic": submissions ride fixed-size scheduled dispatches. */
+    @SerialName("submission_dispatch") val submissionDispatch: String? = null,
+    @SerialName("cover_traffic_rate") val coverTrafficRate: Double? = null,
+    /** The relay decides posture from proven location (core posture_gate.go). */
+    @SerialName("location_gated_posture") val locationGatedPosture: Boolean = false,
 )
 
 @Serializable
