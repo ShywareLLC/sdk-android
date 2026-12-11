@@ -82,6 +82,30 @@ object BrowserDelegation {
             "\"$name\":\"$value\""
         }.toByteArray()
 
+    /** What the browser's QR code holds: `shyware-approve:v1:<session>.<code>.<browser_key>`. */
+    data class ApprovalQr(val sessionId: String, val code: String, val browserKey: String)
+
+    /** The browser's QR code, or null if `text` isn't one. The key is taken from here, never from the relay. */
+    fun parseQr(text: String): ApprovalQr? {
+        if (!text.startsWith(QR_PREFIX)) return null
+        val parts = text.removePrefix(QR_PREFIX).split(".")
+        if (parts.size != 3) return null
+        val (sessionId, code, key) = parts
+        if (!Regex("[A-Za-z0-9_-]{16,64}").matches(sessionId) || !Regex("\\d{2}").matches(code) || browserKey(key) == null) return null
+        return ApprovalQr(sessionId, code, key)
+    }
+
+    /** The browser's proof it opened the credential: HMAC-SHA256(secret, "shyware-delegation-received-v1\n<session>"), hex. */
+    fun receipt(secretHex: String, sessionId: String): String {
+        val secret = secretHex.hexToBytes() ?: throw IllegalArgumentException("Malformed secret")
+        return Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(secret, "HmacSHA256"))
+            doFinal("shyware-delegation-received-v1\n$sessionId".toByteArray()).toHex()
+        }
+    }
+
+    private const val QR_PREFIX = "shyware-approve:v1:"
+
     private fun uncompressed(key: ECPublicKey): ByteArray {
         fun fixed(n: BigInteger) = n.toByteArray().let { if (it.size >= 32) it.copyOfRange(it.size - 32, it.size) else ByteArray(32 - it.size) + it }
         return byteArrayOf(4) + fixed(key.w.affineX) + fixed(key.w.affineY)

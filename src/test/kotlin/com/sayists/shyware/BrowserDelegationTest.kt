@@ -29,4 +29,16 @@ class BrowserDelegationTest {
         assertNull(BrowserDelegation.browserKey("not-a-key"))
         assertNull(BrowserDelegation.browserKey(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(65) { 4 })))
     }
+
+    @Test fun receiptMatchesTheWebSdk() {
+        assertEquals("0c46c427c740e98de90992ea62364caf2855955959ac0c4cd4c0e2edfd149878", BrowserDelegation.receipt("11".repeat(32), "sess-1"))
+    }
+
+    @Test fun parsesOnlyTheBrowsersQr() {
+        val qr = BrowserDelegation.parseQr("shyware-approve:v1:AbCdEfGhIjKlMnOpQrStUv.42.$browserKey")
+        assertEquals("42", qr?.code)
+        assertEquals(browserKey, qr?.browserKey)
+        assertNull(BrowserDelegation.parseQr("https://example.com"))
+        assertNull(BrowserDelegation.parseQr("shyware-approve:v1:AbCdEfGhIjKlMnOpQrStUv.42.not-a-key"))
+    }
 }

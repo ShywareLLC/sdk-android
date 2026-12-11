@@ -20,11 +20,11 @@ import java.util.concurrent.ConcurrentHashMap
 data class LedgerBallot(val ballotId: String, val choices: List<String>, val voterPubKeyHash: String, val superseded: Boolean)
 
 /** A browser waiting for this app's approval. */
-/** `browserKey`: the key the browser's delegated credential is sealed to; null from an older web app. */
-data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long, val browserKey: String? = null)
+data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long)
 
 /** What the relay granted a browser this phone approved. */
-data class BrowserApproval(val writeOnly: Boolean, val approvedUntil: Long, val allowedActions: List<String>)
+/** `credentialSent`: this phone's verification went with the approval (confirm with browserConfirmed). */
+data class BrowserApproval(val writeOnly: Boolean, val approvedUntil: Long, val allowedActions: List<String>, val credentialSent: Boolean = false)
 
 class RelayException(val status: Int, message: String) : Exception(message)
 
@@ -245,7 +245,7 @@ class VoterClient(
         val list = JSONObject(String(postRaw("/web-sessions/pending", "{}".toByteArray(), null))).optJSONArray("sessions") ?: JSONArray()
         return List(list.length()) { i ->
             list.getJSONObject(i).run {
-                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"), optString("browser_key").takeIf { it.isNotEmpty() })
+                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"))
             }
         }
     }
@@ -257,12 +257,40 @@ class VoterClient(
      */
     suspend fun approveBrowser(sessionId: String, code: String, browserKey: String? = null): BrowserApproval {
         val body = JSONObject().put("session_id", sessionId).put("code", code)
-        delegatedCredential(sessionId, browserKey)?.let { body.put("credential", it) }
+        val delegated = delegatedCredential(sessionId, browserKey)
+        delegated?.let { body.put("credential", it.first) }
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
         val bytes = body.toString().toByteArray()
         val out = JSONObject(String(postRaw("/web-sessions/approve", bytes, attestation?.invoke(bytes))))
         val actions = out.optJSONArray("allowed_actions") ?: JSONArray()
-        return BrowserApproval(out.optBoolean("write_only"), out.optLong("approved_until"), List(actions.length()) { actions.getString(it) })
+        delegated?.let { sentSecrets[sessionId] = it.second }
+        return BrowserApproval(out.optBoolean("write_only"), out.optLong("approved_until"), List(actions.length()) { actions.getString(it) }, delegated != null)
+    }
+
+    private val sentSecrets = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * Whether the browser approved as `sessionId` confirms it opened this
+     * phone's verification: its receipt is an HMAC with the credential's
+     * secret, which the relay never sees, so the relay can withhold it but
+     * not fake it. Polls until `timeoutMs`; false means it didn't arrive.
+     */
+    suspend fun browserConfirmed(sessionId: String, timeoutMs: Long = 30_000): Boolean {
+        val secret = sentSecrets[sessionId] ?: return false
+        val expected = BrowserDelegation.receipt(secret, sessionId)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                val got = runCatching {
+                    JSONObject(String(postRaw("/web-sessions/receipt", JSONObject().put("session_id", sessionId).toString().toByteArray(), null))).optString("receipt")
+                }.getOrNull()
+                if (got != null && got.length == expected.length && java.security.MessageDigest.isEqual(got.toByteArray(), expected.toByteArray())) return true
+                kotlinx.coroutines.delay(2_000)
+            }
+            return false
+        } finally {
+            sentSecrets.remove(sessionId)
+        }
     }
 
     /**
@@ -271,13 +299,14 @@ class VoterClient(
      * browser's key (BrowserDelegation). Null, and the browser verifies on its
      * own, when it sent no key or this phone isn't enrolled.
      */
-    private suspend fun delegatedCredential(sessionId: String, browserKey: String?): String? {
+    private suspend fun delegatedCredential(sessionId: String, browserKey: String?): Pair<String, String>? {
         if (browserKey == null || BrowserDelegation.browserKey(browserKey) == null) return null
         val device = device() ?: return null
         val client = enclave ?: return null
         return runCatching {
             val until = EnclaveClient.timestamp(java.util.Date(System.currentTimeMillis() + BROWSER_DELEGATION_MS))
-            BrowserDelegation.seal(browserKey, sessionId, client.delegate(userId, device, until))
+            val credential = client.delegate(userId, device, until)
+            BrowserDelegation.seal(browserKey, sessionId, credential) to credential.getValue("secret_hex")
         }.getOrNull()
     }
 
