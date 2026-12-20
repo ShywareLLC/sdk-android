@@ -22,7 +22,7 @@ object BallotSigMessage {
         "update:$nonce:$pollId:${encodeChoices(choices)}".toByteArray(Charsets.UTF_8)
 }
 
-/** Where secrets rest on the device (EncryptedSecretStore in the app; memory in tests). */
+/** Where secrets rest on the device ([EncryptedSecretStore] in apps; [MemorySecretStore] in tests). */
 interface SecretStore {
     fun get(key: String): String?
     fun put(key: String, value: String)

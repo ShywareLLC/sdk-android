@@ -15,7 +15,8 @@ import android.webkit.CookieManager
  * sign-out, its own stores). Every step is best-effort: a failure is
  * reported and never stops the rest.
  *
- * What the SDK erases: its ballot receipts (`shyware_receipts_<appId>`), the
+ * What the SDK erases: its ballot receipts (`shyware_receipts_<appId>`), its
+ * secret store ([EncryptedSecretStore], `shyware_secrets_<appId>`), the
  * SharedPreferences files named in `preferences` (encrypted or not), the
  * app's cache directory and WebView cookies.
  */
@@ -56,6 +57,7 @@ object ShywareWipe {
 
     private fun sdkSteps(context: Context, appId: String, preferences: List<String>): List<Step> = listOf(
         Step("receipts") { deletePreferences(context, "shyware_receipts_$appId") },
+        Step("secrets") { deletePreferences(context, EncryptedSecretStore.defaultFileName(appId)) },
         Step("preferences") { preferences.forEach { deletePreferences(context, it) } },
         Step("cache") { context.cacheDir.listFiles()?.forEach { it.deleteRecursively() } },
         Step("cookies") {
