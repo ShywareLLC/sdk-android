@@ -1,0 +1,66 @@
+package com.sayists.shyware
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** A write-only cast leaves no key that could find the ballot on the public ledger (as iOS's VotingClient.voterKey). */
+class WriteOnlyKeyTest {
+    private val manifest = Json { ignoreUnknownKeys = true }.decodeFromString<ShyConfig>(
+        """{"contract_version": "shyvoting-v1", "app": {"id": "seda-haqq", "name": "Seda Haqq"}, "domains": {}, "api": {"base_url": "https://relay.test", "auth_scheme": "none"},
+           "identity": {"provider": "didit"}, "anon_layer": {"sdk_id": "shyware-web-v1", "black_box_required": true, "required_flows": []},
+           "signing": {"required": true, "backend": "local_ed25519"},
+           "deployment": {"deployment_tier": "community", "default_posture": "recoverable", "submission_dispatch": "direct",
+             "runtime_fallbacks": {"write_only_on_missing_play_integrity": false, "write_only_on_hostile_network": true, "write_only_on_untrusted_device_attestation": false}}}""")
+
+    private fun client(store: SecretStore, writeOnly: Boolean) = VoterClient(
+        manifest,
+        OkHttpClient.Builder().addInterceptor { chain ->
+            val path = chain.request().url.encodedPath
+            val body = when (path) {
+                "/health" -> """{"result":{"sync_info":{"latest_block_hash":"${"AB".repeat(32)}","latest_block_height":"7"}}}"""
+                "/ballots" -> """{"ballot_id":"${"cd".repeat(32)}","write_only":$writeOnly}"""
+                else -> "{}"
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build(),
+        store, "seda-haqq:u1", { null }, null, { DevicePresenceVerdict(false, true, false) }, CoroutineScope(Dispatchers.IO),
+        tenant = "seda-haqq", ledger = "community",
+    )
+
+    private fun hasKey(store: SecretStore) = VoterKeyStore(store, "seda-haqq:u1").existing("p1") != null
+
+    @Test fun writeOnlyCastForgetsANewKey() = runBlocking {
+        val store = MemorySecretStore()
+        assertTrue(client(store, writeOnly = true).cast("p1", "yes"))
+        assertFalse(hasKey(store))
+        assertNull(client(store, writeOnly = true).findMyBallot("p1"))
+    }
+
+    @Test fun recoverableCastKeepsItsKey() = runBlocking {
+        val store = MemorySecretStore()
+        assertFalse(client(store, writeOnly = false).cast("p1", "yes"))
+        assertTrue(hasKey(store))
+    }
+
+    @Test fun anEarlierKeyStaysSoARetryIsTheSameVoter() = runBlocking {
+        val store = MemorySecretStore()
+        val earlier = VoterKeyStore(store, "seda-haqq:u1").keyFor("p1").publicKeyHex
+        assertTrue(client(store, writeOnly = true).cast("p1", "yes"))
+        assertEquals(earlier, VoterKeyStore(store, "seda-haqq:u1").existing("p1")?.publicKeyHex)
+        assertNotNull(earlier)
+    }
+}

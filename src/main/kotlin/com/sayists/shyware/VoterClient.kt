@@ -182,11 +182,20 @@ class VoterClient(
      * certified), in which case nothing can show it back later.
      */
     suspend fun cast(pollId: String, choice: String): Boolean {
+        val hadKey = keys.existing(pollId) != null
         val (tx, _) = buildCast(pollId, choice)
         val body = JSONObject().put("tx", tx)
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
         val response = submit("cast", "/ballots", body)
-        return response.optBoolean("write_only", false)
+        val writeOnly = response.optBoolean("write_only", false)
+        // Write-only, as on iOS (VotingClient.voterKey): the device must not
+        // keep a key that finds this ballot on the public ledger, or a seized
+        // phone shows the vote. A key from an earlier cast of this poll stays,
+        // so a retry is still the same voter. Changing it later goes through
+        // recovery (the enclave and the reconciling authority), from a phone
+        // that passes the posture checks.
+        if (writeOnly && !hadKey) keys.forget(pollId)
+        return writeOnly
     }
 
     /**
