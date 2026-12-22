@@ -61,7 +61,8 @@ class VoterPortTest {
 
     /** A gateway built from BouncyCastle opens what the client seals, and the client opens the gateway's reply. */
     @Test fun obliviousHttpRoundTrip() {
-        val hpke = ObliviousHttp.hpke()
+        val hpke = org.bouncycastle.crypto.hpke.HPKE(org.bouncycastle.crypto.hpke.HPKE.mode_base, org.bouncycastle.crypto.hpke.HPKE.kem_X25519_SHA256,
+            org.bouncycastle.crypto.hpke.HPKE.kdf_HKDF_SHA256, org.bouncycastle.crypto.hpke.HPKE.aead_AES_GCM128)
         val keyPair = hpke.generatePrivateKey()
         val pub = (keyPair.public as X25519PublicKeyParameters).encoded
         val config = byteArrayOf(7, 0x00, 0x20) + pub + byteArrayOf(0x00, 0x04, 0x00, 0x01, 0x00, 0x01)

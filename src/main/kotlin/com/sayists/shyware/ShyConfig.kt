@@ -54,6 +54,8 @@ data class IdentityConfig(
     @SerialName("attestation_service_base_url") val attestationServiceBaseUrl: String? = null,
     /** The enclave's Oblivious HTTP key configuration; requests are sealed to it. */
     @SerialName("attestation_service_ohttp_key_config_hex") val attestationServiceOhttpKeyConfigHex: String? = null,
+    /** The enclave's key configurations, most preferred first (X-Wing, post-quantum); the first supported is used. */
+    @SerialName("attestation_service_ohttp_key_configs_hex") val attestationServiceOhttpKeyConfigsHex: List<String>? = null,
 )
 
 @Serializable

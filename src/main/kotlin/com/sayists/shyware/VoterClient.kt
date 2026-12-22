@@ -55,7 +55,7 @@ class VoterClient(
     private val secrets = store
     private val relay = (manifest.api.submitBaseUrl ?: manifest.api.baseUrl).trimEnd('/')
     private val enclave = manifest.identity.attestationServiceBaseUrl?.let {
-        EnclaveClient(it, manifest.identity.attestationServiceOhttpKeyConfigHex, http)
+        EnclaveClient(it, manifest.identity.attestationServiceOhttpKeyConfigHex, http, manifest.identity.attestationServiceOhttpKeyConfigsHex)
     }
     private val jsonType = "application/json".toMediaType()
 

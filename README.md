@@ -90,3 +90,13 @@ poll's key with `TenantEnrollmentClient.awaitPresentation(grant = …)` (the wei
 poll's key in `VoterKeyStore`. After an erase, `TenantBallot.recoverAndChange` changes the earlier
 ballot: the enclave signs the identity half (`authorizeRecovery`), the tenant's RA the other.
 
+
+## Post-quantum Oblivious HTTP (0.4.4)
+
+`identity.attestation_service_ohttp_key_configs_hex` lists the attestation
+service's key configurations, most preferred first. `EnclaveClient` (built by
+`VoterClient`) seals to the first it supports: X-Wing (MLKEM768-X25519, KEM
+`0x647a`) with AES-256-GCM through BouncyCastle, else DHKEM(X25519) with
+AES-128-GCM. When the list is absent, the singular
+`attestation_service_ohttp_key_config_hex` is used as before.
+`ObliviousHttp.preferredConfig` makes the same choice for other gateways.

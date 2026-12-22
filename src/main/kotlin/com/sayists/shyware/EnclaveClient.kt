@@ -30,8 +30,13 @@ class EnclaveClient(
     private val baseUrl: String,
     ohttpKeyConfigHex: String?,
     private val http: OkHttpClient,
+    /** The enclave's key configurations in preference order; when set, the first supported wins over [ohttpKeyConfigHex]. */
+    ohttpKeyConfigsHex: List<String>? = null,
 ) {
-    private val ohttpConfig: ByteArray? = ohttpKeyConfigHex?.let { it.hexToBytes() ?: ByteArray(0) }
+    // A malformed pin fails every call (BadKeyConfig) rather than going out plain.
+    private val ohttpConfig: ByteArray? = if (!ohttpKeyConfigsHex.isNullOrEmpty()) {
+        ObliviousHttp.preferredConfig(ohttpKeyConfigsHex.mapNotNull { it.hexToBytes() }) ?: ByteArray(0)
+    } else ohttpKeyConfigHex?.let { it.hexToBytes() ?: ByteArray(0) }
 
     /** POST /device-secret/enroll, right after Didit approves this device's verification. */
     suspend fun enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String): EnrolledDevice {

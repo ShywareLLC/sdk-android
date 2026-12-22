@@ -15,7 +15,13 @@ import javax.crypto.spec.SecretKeySpec
  * each request to the service's pinned HPKE key means it relays ciphertext
  * only, and the response opens only with a key this request derived.
  *
- * Suite: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM.
+ * Suites, by the KEM a key configuration names:
+ *  - X-Wing (MLKEM768-X25519, 0x647a), HKDF-SHA256, AES-256-GCM: post-quantum,
+ *    so a recording of today's traffic stays sealed against a future quantum
+ *    computer.
+ *  - DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM: classical.
+ * [preferredConfig] picks the first of a preference-ordered list (shyconfig
+ * `identity.attestation_service_ohttp_key_configs_hex`) this code supports.
  */
 object ObliviousHttp {
     class BadKeyConfig : Exception("Bad OHTTP key configuration")
@@ -23,45 +29,73 @@ object ObliviousHttp {
 
     private val requestLabel = "message/bhttp request".toByteArray()
     private val responseLabel = "message/bhttp response".toByteArray()
-    private const val NK = 16
     private const val NN = 12
+    internal const val KEM_X25519: Short = 0x0020
+    internal const val KEM_XWING: Short = 0x647a
 
-    class Sealed internal constructor(val body: ByteArray, internal val enc: ByteArray, internal val secret: ByteArray) {
-        fun open(response: ByteArray): ByteArray = openResponse(response, enc, secret)
+    /** A key configuration this code can read (RFC 9458 §3). */
+    internal class KeyConfig(val keyId: Byte, val kem: Short, val aead: Short, val publicKey: ByteArray) {
+        /** The AEAD key length, which also sizes the exported response secret. */
+        val nk get() = if (aead == HPKE.aead_AES_GCM256) 32 else 16
+        val header get() = byteArrayOf(keyId, (kem.toInt() shr 8).toByte(), kem.toByte(), 0x00, 0x01, (aead.toInt() shr 8).toByte(), aead.toByte())
+        fun hpke() = HPKE(HPKE.mode_base, if (kem == KEM_XWING) HPKE.kem_X_WING else HPKE.kem_X25519_SHA256, HPKE.kdf_HKDF_SHA256, aead)
     }
 
-    internal fun hpke() = HPKE(HPKE.mode_base, HPKE.kem_X25519_SHA256, HPKE.kdf_HKDF_SHA256, HPKE.aead_AES_GCM128)
+    private fun u16(bytes: ByteArray, at: Int) = ((bytes[at].toInt() and 0xff) shl 8) or (bytes[at + 1].toInt() and 0xff)
 
-    /** Key ID, KEM 0x0020, 32-byte X25519 key, then KDF/AEAD pairs (RFC 9458 §3). */
+    /** Reads [config]; null if this code cannot seal to it. */
+    internal fun keyConfig(config: ByteArray): KeyConfig? {
+        if (config.size < 3) return null
+        val (publicKeyLength, aead) = when (u16(config, 1).toShort()) {
+            KEM_X25519 -> 32 to HPKE.aead_AES_GCM128
+            KEM_XWING -> 1216 to HPKE.aead_AES_GCM256
+            else -> return null
+        }
+        val listAt = 3 + publicKeyLength
+        if (config.size < listAt + 2) return null
+        val listLength = u16(config, listAt)
+        if (listLength % 4 != 0 || config.size != listAt + 2 + listLength) return null
+        val supported = (listAt + 2 until config.size step 4).any { u16(config, it) == 0x0001 && u16(config, it + 2) == aead.toInt() }
+        if (!supported) return null
+        return KeyConfig(config[0], u16(config, 1).toShort(), aead, config.copyOfRange(3, listAt))
+    }
+
+    /** The first of [configs] (most preferred first) this code can seal to. */
+    fun preferredConfig(configs: List<ByteArray>): ByteArray? = configs.firstOrNull { keyConfig(it) != null }
+
+    class Sealed internal constructor(val body: ByteArray, internal val enc: ByteArray, internal val secret: ByteArray, internal val nk: Int) {
+        fun open(response: ByteArray): ByteArray = openResponse(response, enc, secret, nk)
+    }
+
+    /** Key ID, KEM, public key, then KDF/AEAD pairs (RFC 9458 §3). */
     fun seal(request: ByteArray, config: ByteArray): Sealed {
-        if (config.size < 41 || config[1] != 0.toByte() || config[2] != 0x20.toByte()) throw BadKeyConfig()
-        val header = byteArrayOf(config[0], 0x00, 0x20, 0x00, 0x01, 0x00, 0x01)
-        val hpke = hpke()
-        val recipient = hpke.deserializePublicKey(config.copyOfRange(3, 35))
-        val context = hpke.setupBaseS(recipient, requestLabel + byteArrayOf(0) + header)
+        val key = keyConfig(config) ?: throw BadKeyConfig()
+        val hpke = key.hpke()
+        val recipient = hpke.deserializePublicKey(key.publicKey)
+        val context = hpke.setupBaseS(recipient, requestLabel + byteArrayOf(0) + key.header)
         val ciphertext = context.seal(ByteArray(0), request)
-        val secret = context.export(responseLabel, NK)
+        val secret = context.export(responseLabel, key.nk)
         val enc = context.encapsulation
-        return Sealed(header + enc + ciphertext, enc, secret)
+        return Sealed(key.header + enc + ciphertext, enc, secret, key.nk)
     }
 
     /** RFC 9458 §4.4: key and nonce from the exported secret, enc and the response nonce. */
-    internal fun openResponse(response: ByteArray, enc: ByteArray, secret: ByteArray): ByteArray {
-        val nonceLength = maxOf(NN, NK)
+    internal fun openResponse(response: ByteArray, enc: ByteArray, secret: ByteArray, nk: Int = 16): ByteArray {
+        val nonceLength = maxOf(NN, nk)
         if (response.size < nonceLength + 16) throw MalformedResponse()
         val responseNonce = response.copyOfRange(0, nonceLength)
-        val (key, nonce) = responseKeys(secret, enc, responseNonce)
+        val (key, nonce) = responseKeys(secret, enc, responseNonce, nk)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
         return cipher.doFinal(response, nonceLength, response.size - nonceLength)
     }
 
-    internal fun responseKeys(secret: ByteArray, enc: ByteArray, responseNonce: ByteArray): Pair<ByteArray, ByteArray> {
+    internal fun responseKeys(secret: ByteArray, enc: ByteArray, responseNonce: ByteArray, nk: Int = 16): Pair<ByteArray, ByteArray> {
         fun expand(info: String, length: Int): ByteArray = ByteArray(length).also {
             HKDFBytesGenerator(SHA256Digest()).apply { init(HKDFParameters(secret, enc + responseNonce, info.toByteArray())) }
                 .generateBytes(it, 0, length)
         }
-        return expand("key", NK) to expand("nonce", NN)
+        return expand("key", nk) to expand("nonce", NN)
     }
 }
 
