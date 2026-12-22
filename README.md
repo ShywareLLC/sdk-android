@@ -21,6 +21,14 @@ beacon and transaction fields, and no recoverable receipt is saved. A receipt is
 saved only when the server returns matching beacon/nonce material and posture
 permits retention. Local draft material is never substituted for a server receipt.
 
+`TenantEnrollment` holds the callers a tenant app needs to enroll members through
+the enclave gate: the Didit device commitment (`EnrollmentSecrets`, `DiditDeviceStore`),
+the device-proof MAC, `TenantEnrollmentClient` (enroll the device secret, attest a
+scope, run a connectionless presentation) and `CredentialRecoveryClient` (request
+or revoke the tenant's credential through `@shyware/sdk`'s credentialRecovery
+routes). It has no UI. The tenant's Identus holder is the separate
+`sdk-android-identus` library.
+
 Provides `DPIAHelpers` — a Kotlin library of assertion utilities used to verify structural invariant compliance (two-list write, rejection predicate, count-match) against a live or mock Shyware node from Android/JVM test suites.
 
 The stack-6 DPIA evidence suite runs 14 suites, 385 assertions covering the write-kernel, vote-write, and cover-traffic families.
@@ -37,7 +45,7 @@ The stack-6 DPIA evidence suite runs 14 suites, 385 assertions covering the writ
 
 ```kotlin
 dependencies {
-    implementation("com.shyware:sdk-android:0.4.0")
+    implementation("com.shyware:sdk-android:0.4.1")
 }
 ```
 

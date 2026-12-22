@@ -43,7 +43,8 @@ data class ApiConfig(
 @Serializable
 data class IdentityConfig(
     val provider: String,
-    val mode: String,
+    /** Absent on manifests that name only a provider (e.g. identus tenants). */
+    val mode: String = "",
     @SerialName("issuer_did") val issuerDid: String? = null,
     @SerialName("workflow_id") val workflowId: String? = null,
     @SerialName("recommended_idv") val recommendedIdv: String? = null,

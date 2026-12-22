@@ -1,0 +1,246 @@
+package com.sayists.shyware
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+// A device's enrollment on a community-ledger tenant: the Kotlin half of the
+// web SDK's clients/enrollment, clients/credentialRecovery and
+// clients/identusPresentation, and of iOS's TenantEnrollment.swift.
+//
+//   1. Didit: EnrollmentSecrets.commitment before the scan, your server opens
+//      the Didit session, then enrollDeviceSecret trades the approved session
+//      (once) for a DiditDevice. DiditDeviceStore keeps it.
+//   2. attestScope: the enclave signs a device key for one scope
+//      ("tenant/voting/<poll>", "tenant/store/<id>", "tenant/recovery/holder").
+//   3. Credentials (identus tenants): CredentialRecoveryClient asks the
+//      tenant's server for a membership credential offer, or revokes it.
+//   4. Presenting it: requestPresentation / awaitPresentation; the person's
+//      holder (sdk-android-identus, or a wallet app) answers the request.
+//
+// The enclave statement is the same everywhere:
+//   idv_attestation_sig = Ed25519_enclave( sha256(device_pub || signed_scope || identity_hash) )
+// No UI here.
+
+/** The Didit device credential the enclave enrolled for this device. */
+data class DiditDevice(val userId: String, val deviceId: String, val secretHex: String, val identityKeyHex: String) {
+    fun toJson(): String = JSONObject(mapOf("userId" to userId, "deviceId" to deviceId, "secretHex" to secretHex, "identityKeyHex" to identityKeyHex)).toString()
+
+    companion object {
+        fun fromJson(json: String): DiditDevice? = runCatching {
+            JSONObject(json).run { DiditDevice(getString("userId"), getString("deviceId"), getString("secretHex"), getString("identityKeyHex")) }
+        }.getOrNull()
+    }
+}
+
+/** What the enclave signed for one device key and scope. */
+data class ScopeAttestation(val identityHash: String, val signatureHex: String, val signedScope: String?) {
+    /** Base64, as the chain takes it. */
+    val signatureBase64: String get() = Base64.getEncoder().encodeToString(signatureHex.hexToBytes() ?: ByteArray(0))
+}
+
+/**
+ * A refusal from the enclave or the tenant's server, with its machine-readable
+ * code (device_not_enrolled, credential_not_yours, revoked, expired,
+ * holder_mismatch, challenge_mismatch, not_verified, no_credential,
+ * session_used, commitment_mismatch, timeout).
+ */
+class EnrollmentRefusal(val status: Int, val code: String?, message: String) : Exception(message)
+
+/** A fresh Ed25519 key for one scope. */
+class ScopeKey internal constructor(private val key: Ed25519PrivateKeyParameters) {
+    val publicHex: String get() = key.generatePublicKey().encoded.toHex()
+    fun sign(message: ByteArray): ByteArray = Ed25519Signer().run {
+        init(true, key)
+        update(message, 0, message.size)
+        generateSignature()
+    }
+}
+
+object TenantEnrollment {
+    /** The tenant's scope a membership credential is issued under. */
+    fun recoveryScope(tenant: String) = "$tenant/recovery/holder"
+
+    /** Millisecond UTC ISO 8601, as iOS's ISO8601DateFormatter with fractional seconds. */
+    fun timestamp(now: Date = Date()): String =
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("UTC") }.format(now)
+
+    /**
+     * The device's proof for one request: an HMAC with its credential over the
+     * key and scope (`shyware-ballot-key-request-v1`), fresh at the enclave.
+     */
+    fun deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date()): Map<String, String> {
+        val timestamp = timestamp(now)
+        val mac = EnclaveClient.mac(device.secretHex, listOf("shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp))
+        return mapOf("user_id" to device.userId, "device_id" to device.deviceId, "timestamp" to timestamp, "mac" to mac, "identity_key" to device.identityKeyHex)
+    }
+
+    fun newDeviceKey(): ScopeKey = ScopeKey(Ed25519PrivateKeyParameters(SecureRandom()))
+}
+
+/**
+ * The secret a device commits to before a Didit verification starts: only its
+ * SHA-256 goes into the session, so nobody who learns the session id can
+ * enroll with it. Kept in the app's [SecretStore], single use.
+ */
+class EnrollmentSecrets(private val store: SecretStore) {
+    private fun key(userId: String) = "enrollment-secret:$userId"
+
+    /** Creates (or reuses) this account's pending secret and returns its commitment, hex. */
+    fun commitment(userId: String): String {
+        val hex = store.get(key(userId)) ?: ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex().also { store.put(key(userId), it) }
+        return MessageDigest.getInstance("SHA-256").digest(hex.hexToBytes()!!).toHex()
+    }
+
+    fun secretHex(userId: String): String? = store.get(key(userId))
+    fun clear(userId: String) = store.remove(key(userId))
+}
+
+/**
+ * Keeps the Didit device credential in the app's [SecretStore]. With
+ * [EncryptedSecretStore] under its default file name, [ShywareWipe.erase]
+ * removes it with the rest of the SDK's secrets.
+ */
+class DiditDeviceStore(private val store: SecretStore) {
+    private fun key(account: String) = "didit-device:$account"
+    fun save(device: DiditDevice, account: String) = store.put(key(account), device.toJson())
+    fun load(account: String): DiditDevice? = store.get(key(account))?.let(DiditDevice::fromJson)
+    fun delete(account: String) = store.remove(key(account))
+}
+
+private val JSON_TYPE = "application/json".toMediaType()
+
+private suspend fun postJson(http: OkHttpClient, url: String, body: Map<String, Any>, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject> =
+    withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url).post(JSONObject(body).toString().toRequestBody(JSON_TYPE))
+            .apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+        http.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            response.code to (runCatching { JSONObject(text) }.getOrNull() ?: JSONObject())
+        }
+    }
+
+private fun refusal(status: Int, out: JSONObject, fallback: String) =
+    EnrollmentRefusal(status, out.optString("code").ifEmpty { null }, out.optString("error").ifEmpty { fallback })
+
+/** The enclave calls for tenant enrollment. `gateBase` is e.g. https://attest.thumbprint.us:8443 */
+class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = OkHttpClient()) {
+    private val base = gateBase.trimEnd('/')
+
+    /** Trades an approved Didit session, once, for this device's credential. `userId` is e.g. "bigglom:<uid>". */
+    suspend fun enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String): DiditDevice {
+        val out = post("/device-secret/enroll", mapOf("session_id" to sessionId, "user_id" to userId, "enrollment_secret" to enrollmentSecretHex))
+        val device = DiditDevice(userId, out.optString("device_id"), out.optString("secret_hex"), out.optString("identity_key_hex"))
+        if (device.deviceId.isEmpty() || device.secretHex.hexToBytes()?.size != 32 || device.identityKeyHex.hexToBytes()?.size != 32) {
+            throw EnrollmentRefusal(200, null, "unexpected enrollment response")
+        }
+        return device
+    }
+
+    /** The enclave's statement for one device key and scope (Didit tenants, and the recovery scope on identus tenants). */
+    suspend fun attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?): ScopeAttestation {
+        val proof = TenantEnrollment.deviceProof(device, devicePubHex, scope)
+        val body = proof - "identity_key" + mapOf("voter_pub_key" to devicePubHex, "poll_id" to scope, "identity_key" to proof.getValue("identity_key")) +
+            (ledger?.let { mapOf("ledger" to it) } ?: emptyMap())
+        return attestation(post("/attest", body))
+    }
+
+    /** Asks the enclave for a proof request for one scope (identus tenants): presentation id and the holder's out-of-band request. */
+    suspend fun requestPresentation(ledger: String, scope: String, devicePubHex: String): Pair<String, String> {
+        val out = post("/identus/presentation-request", mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex))
+        val id = out.optString("presentation_id"); val url = out.optString("invitation_url")
+        if (id.isEmpty() || url.isEmpty()) throw EnrollmentRefusal(200, null, "unexpected presentation request")
+        return id to url
+    }
+
+    /** Checks once whether the holder's presentation was verified: null while pending. */
+    suspend fun checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String): ScopeAttestation? {
+        val body = TenantEnrollment.deviceProof(device, devicePubHex, scope) +
+            mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex, "presentation_id" to presentationId)
+        val (status, out) = postJson(http, base + "/identus/attest", body)
+        if (status == 202) return null
+        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
+        return attestation(out)
+    }
+
+    /** Polls [checkPresentation] until the holder answers (default every 2 s, up to 60 s). */
+    suspend fun awaitPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
+                                  intervalMs: Long = 2000, timeoutMs: Long = 60000): ScopeAttestation {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            checkPresentation(ledger, scope, device, devicePubHex, presentationId)?.let { return it }
+            if (System.currentTimeMillis() + intervalMs > deadline) throw EnrollmentRefusal(0, "timeout", "The credential wasn't presented in time.")
+            delay(intervalMs)
+        }
+    }
+
+    private fun attestation(out: JSONObject): ScopeAttestation {
+        val ih = out.optString("identity_hash"); val sig = out.optString("idv_attestation_sig")
+        if (ih.isEmpty() || sig.hexToBytes() == null) throw EnrollmentRefusal(200, null, "unexpected attestation response")
+        return ScopeAttestation(ih, sig, out.optString("signed_scope").ifEmpty { null })
+    }
+
+    private suspend fun post(path: String, body: Map<String, String>): JSONObject {
+        val (status, out) = postJson(http, base + path, body)
+        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
+        return out
+    }
+}
+
+/**
+ * The device's half of the tenant server's credential routes
+ * (`mountCredentialRecovery`: `POST <prefix>/issue` and `<prefix>/revoke`).
+ * Each request carries a fresh enclave statement for the recovery scope and
+ * the device key's signature over `credential-<issue|revoke>:<scope>:<ms>:<nonce>`.
+ *
+ * @param apiBase the tenant's server, e.g. https://quorum.bigglom.com
+ * @param headers e.g. the tenant's sign-in header, fetched per request
+ */
+class CredentialRecoveryClient(
+    apiBase: String,
+    private val prefix: String = "/api/credentials",
+    private val http: OkHttpClient = OkHttpClient(),
+    private val headers: suspend () -> Map<String, String> = { emptyMap() },
+) {
+    private val base = apiBase.trimEnd('/')
+
+    data class Offer(val recordId: String, val invitationUrl: String?, val replaced: Boolean)
+
+    suspend fun requestCredential(enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice): Offer {
+        val out = signedPost(enclave, ledger, tenant, device, "/issue", "issue")
+        return Offer(out.optString("recordId"), out.optString("invitationUrl").ifEmpty { null }, out.optBoolean("replaced"))
+    }
+
+    /** Revokes the person's credential and drops the issuer's record. Call before a wipe. False when there was nothing to revoke. */
+    suspend fun revokeCredential(enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice): Boolean =
+        signedPost(enclave, ledger, tenant, device, "/revoke", "revoke").optBoolean("revoked")
+
+    private suspend fun signedPost(enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice, path: String, verb: String): JSONObject {
+        val scope = TenantEnrollment.recoveryScope(tenant)
+        val key = TenantEnrollment.newDeviceKey()
+        val attestation = enclave.attestScope(device, key.publicHex, scope, ledger)
+        val timestamp = System.currentTimeMillis()
+        val nonce = ByteArray(16).also { SecureRandom().nextBytes(it) }.toHex()
+        val signature = key.sign("credential-$verb:$scope:$timestamp:$nonce".toByteArray())
+        val (status, out) = postJson(http, base + prefix + path, mapOf(
+            "device_pub_key" to key.publicHex, "identity_hash" to attestation.identityHash, "idv_attestation_sig" to attestation.signatureBase64,
+            "timestamp" to timestamp, "nonce" to nonce, "device_sig" to Base64.getEncoder().encodeToString(signature),
+        ), headers())
+        if (status !in 200..299) throw refusal(status, out, "credential request failed (HTTP $status)")
+        return out
+    }
+}
