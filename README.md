@@ -100,3 +100,12 @@ service's key configurations, most preferred first. `EnclaveClient` (built by
 AES-128-GCM. When the list is absent, the singular
 `attestation_service_ohttp_key_config_hex` is used as before.
 `ObliviousHttp.preferredConfig` makes the same choice for other gateways.
+
+## Post-quantum browser approval (0.4.5)
+
+`BrowserDelegation.parseQr` reads v2 approval codes
+(`shyware-approve:v2:<session>.<code>.<commitment>`), where the commitment is
+the SHA-256 of the browser's X-Wing key. `VoterClient.approveBrowser(browserKey =)`
+takes either version: given a commitment it reads the key from the relay
+(`PendingBrowser.browserKeyXWing`), uses it only if it matches, and seals with
+HPKE X-Wing / AES-256-GCM (`BrowserDelegation.sealV2`).

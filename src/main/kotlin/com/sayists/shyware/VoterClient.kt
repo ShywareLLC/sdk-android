@@ -20,7 +20,8 @@ import java.util.concurrent.ConcurrentHashMap
 data class LedgerBallot(val ballotId: String, val choices: List<String>, val voterPubKeyHash: String, val superseded: Boolean)
 
 /** A browser waiting for this app's approval. */
-data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long)
+/** A browser waiting for approval; a v2 browser's X-Wing key is trusted only against its QR code's commitment. */
+data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long, val browserKeyXWing: String? = null)
 
 /** What the relay granted a browser this phone approved. */
 /** `credentialSent`: this phone's verification went with the approval (confirm with browserConfirmed). */
@@ -245,7 +246,8 @@ class VoterClient(
         val list = JSONObject(String(postRaw("/web-sessions/pending", "{}".toByteArray(), null))).optJSONArray("sessions") ?: JSONArray()
         return List(list.length()) { i ->
             list.getJSONObject(i).run {
-                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"))
+                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"),
+                    optString("browser_key_xwing").takeIf { it.isNotEmpty() })
             }
         }
     }
@@ -300,13 +302,24 @@ class VoterClient(
      * own, when it sent no key or this phone isn't enrolled.
      */
     private suspend fun delegatedCredential(sessionId: String, browserKey: String?): Pair<String, String>? {
-        if (browserKey == null || BrowserDelegation.browserKey(browserKey) == null) return null
+        if (browserKey == null) return null
+        // v2: the QR code carried the X-Wing key's commitment; the key comes
+        // from the relay and is used only if it matches.
+        val xwingKey = if (browserKey.length == 43) {
+            val key = runCatching { pendingBrowsers() }.getOrNull()?.firstOrNull { it.sessionId == sessionId }?.browserKeyXWing ?: return null
+            if (!BrowserDelegation.browserKeyMatches(key, browserKey)) return null
+            key
+        } else {
+            if (BrowserDelegation.browserKey(browserKey) == null) return null
+            null
+        }
         val device = device() ?: return null
         val client = enclave ?: return null
         return runCatching {
             val until = EnclaveClient.timestamp(java.util.Date(System.currentTimeMillis() + BROWSER_DELEGATION_MS))
             val credential = client.delegate(userId, device, until)
-            BrowserDelegation.seal(browserKey, sessionId, credential) to credential.getValue("secret_hex")
+            val sealed = if (xwingKey != null) BrowserDelegation.sealV2(xwingKey, sessionId, credential) else BrowserDelegation.seal(browserKey, sessionId, credential)
+            sealed to credential.getValue("secret_hex")
         }.getOrNull()
     }
 
