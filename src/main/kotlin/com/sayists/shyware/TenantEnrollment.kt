@@ -48,7 +48,7 @@ data class DiditDevice(val userId: String, val deviceId: String, val secretHex: 
 }
 
 /** What the enclave signed for one device key and scope. */
-data class ScopeAttestation(val identityHash: String, val signatureHex: String, val signedScope: String?) {
+data class ScopeAttestation(val identityHash: String, val signatureHex: String, val signedScope: String?, val weight: Int? = null) {
     /** Base64, as the chain takes it. */
     val signatureBase64: String get() = Base64.getEncoder().encodeToString(signatureHex.hexToBytes() ?: ByteArray(0))
 }
@@ -124,7 +124,7 @@ class DiditDeviceStore(private val store: SecretStore) {
 
 private val JSON_TYPE = "application/json".toMediaType()
 
-private suspend fun postJson(http: OkHttpClient, url: String, body: Map<String, Any>, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject> =
+internal suspend fun postJson(http: OkHttpClient, url: String, body: Map<String, Any>, headers: Map<String, String> = emptyMap()): Pair<Int, JSONObject> =
     withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url).post(JSONObject(body).toString().toRequestBody(JSON_TYPE))
             .apply { headers.forEach { (k, v) -> header(k, v) } }.build()
@@ -134,7 +134,7 @@ private suspend fun postJson(http: OkHttpClient, url: String, body: Map<String, 
         }
     }
 
-private fun refusal(status: Int, out: JSONObject, fallback: String) =
+internal fun refusal(status: Int, out: JSONObject, fallback: String) =
     EnrollmentRefusal(status, out.optString("code").ifEmpty { null }, out.optString("error").ifEmpty { fallback })
 
 /** The enclave calls for tenant enrollment. `gateBase` is e.g. https://attest.thumbprint.us:8443 */
@@ -168,9 +168,10 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
     }
 
     /** Checks once whether the holder's presentation was verified: null while pending. */
-    suspend fun checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String): ScopeAttestation? {
-        val body = TenantEnrollment.deviceProof(device, devicePubHex, scope) +
-            mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex, "presentation_id" to presentationId)
+    suspend fun checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String, grant: JSONObject? = null): ScopeAttestation? {
+        val body: Map<String, Any> = TenantEnrollment.deviceProof(device, devicePubHex, scope) +
+            mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex, "presentation_id" to presentationId) +
+            (grant?.let { mapOf("grant" to it) } ?: emptyMap())
         val (status, out) = postJson(http, base + "/identus/attest", body)
         if (status == 202) return null
         if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
@@ -179,10 +180,10 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
 
     /** Polls [checkPresentation] until the holder answers (default every 2 s, up to 60 s). */
     suspend fun awaitPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
-                                  intervalMs: Long = 2000, timeoutMs: Long = 60000): ScopeAttestation {
+                                  intervalMs: Long = 2000, timeoutMs: Long = 60000, grant: JSONObject? = null): ScopeAttestation {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            checkPresentation(ledger, scope, device, devicePubHex, presentationId)?.let { return it }
+            checkPresentation(ledger, scope, device, devicePubHex, presentationId, grant)?.let { return it }
             if (System.currentTimeMillis() + intervalMs > deadline) throw EnrollmentRefusal(0, "timeout", "The credential wasn't presented in time.")
             delay(intervalMs)
         }
@@ -191,7 +192,21 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
     private fun attestation(out: JSONObject): ScopeAttestation {
         val ih = out.optString("identity_hash"); val sig = out.optString("idv_attestation_sig")
         if (ih.isEmpty() || sig.hexToBytes() == null) throw EnrollmentRefusal(200, null, "unexpected attestation response")
-        return ScopeAttestation(ih, sig, out.optString("signed_scope").ifEmpty { null })
+        return ScopeAttestation(ih, sig, out.optString("signed_scope").ifEmpty { null }, if (out.has("weight")) out.optInt("weight") else null)
+    }
+
+    /**
+     * The enclave's identity half of a recovery update after an erase
+     * (/recovery/tenant/authorize), proven with the Didit device credential for
+     * the new key. Returns {payload, identity_signature}.
+     */
+    suspend fun authorizeRecovery(ledger: String, tenant: String, device: DiditDevice, data: JSONObject): JSONObject {
+        val pollId = data.getString("scoping_id"); val pub = data.getString("voter_pub_key")
+        val scope = TenantBallot.scope(tenant, pollId)
+        val body: Map<String, Any> = TenantEnrollment.deviceProof(device, pub, scope) + mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to pub, "data" to data)
+        val (status, out) = postJson(http, base + "/recovery/tenant/authorize", body)
+        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
+        return out
     }
 
     private suspend fun post(path: String, body: Map<String, String>): JSONObject {

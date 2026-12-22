@@ -45,7 +45,7 @@ The stack-6 DPIA evidence suite runs 14 suites, 385 assertions covering the writ
 
 ```kotlin
 dependencies {
-    implementation("com.shyware:sdk-android:0.4.1")
+    implementation("com.shyware:sdk-android:0.4.2")
 }
 ```
 
@@ -80,3 +80,13 @@ See [LICENSE](./LICENSE) and [shyware.fyi/legal](https://shyware.fyi/legal/).
 
 Patent Pending, U.S. App. No. 64/074,348.
 Copyright © 2026 Nicholas Carducci / Shyware LLC.
+
+## Organizations and proposals (0.4.2)
+
+`TenantBallot` and `OrgClient` are the device side of a tenant's polls on a shared ledger (the web
+SDK's `orgRoles`, `tenantGovernance` and `twoListRoutes` core `voting`): fetch a grant, enroll the
+poll's key with `TenantEnrollmentClient.awaitPresentation(grant = …)` (the weight comes back in
+`ScopeAttestation.weight`), then `TenantBallot.cast` / `change` and `OrgClient.submitBallot`. Keep the
+poll's key in `VoterKeyStore`. After an erase, `TenantBallot.recoverAndChange` changes the earlier
+ballot: the enclave signs the identity half (`authorizeRecovery`), the tenant's RA the other.
+
