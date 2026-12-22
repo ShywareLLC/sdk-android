@@ -47,13 +47,13 @@ class EnclaveClient(
     }
 
     /** POST /attest: the enclave's signature over this poll's ballot key, and the identity hash. */
-    suspend fun attest(userId: String, device: EnrolledDevice, voterPubKeyHex: String, pollId: String): Pair<ByteArray, String> {
+    suspend fun attest(userId: String, device: EnrolledDevice, voterPubKeyHex: String, pollId: String, ledger: String? = null): Pair<ByteArray, String> {
         val timestamp = timestamp()
         val mac = mac(device.secretHex, listOf("shyware-ballot-key-request-v1", userId, device.deviceId, voterPubKeyHex, pollId, timestamp))
         val out = post("/attest", mapOf(
             "user_id" to userId, "device_id" to device.deviceId, "voter_pub_key" to voterPubKeyHex, "poll_id" to pollId,
             "timestamp" to timestamp, "mac" to mac, "identity_key" to device.identityKeyHex,
-        ))
+        ) + (ledger?.let { mapOf("ledger" to it) } ?: emptyMap()))
         val signature = out.getString("idv_attestation_sig").hexToBytes() ?: throw IllegalStateException("Enclave returned a non-hex signature")
         return signature to out.getString("identity_hash")
     }

@@ -51,6 +51,14 @@ class VoterClient(
     /** DevicePresence.assess, bound to the app's context. */
     private val presence: suspend (List<String>) -> DevicePresenceVerdict,
     private val scope: CoroutineScope,
+    /**
+     * A tenant on a shared ledger (e.g. "seda-haqq" on "community"): ballot
+     * keys are attested for the scope "<tenant>/voting/<poll>" on that ledger,
+     * the scope the tenant's relay checks. Null (Thumbprint's own ledger): the
+     * poll id alone, as before.
+     */
+    private val tenant: String? = null,
+    private val ledger: String? = null,
 ) {
     private val keys = VoterKeyStore(store, userId)
     private val secrets = store
@@ -149,7 +157,7 @@ class VoterClient(
     private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject) {
         val client = enclave ?: return
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
-        val (signature, identityHash) = client.attest(userId, device, key.publicKeyHex, pollId)
+        val (signature, identityHash) = client.attest(userId, device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger)
         data.put("idv_attestation_sig", Base64.getEncoder().encodeToString(signature))
         data.put("identity_hash", identityHash)
     }
