@@ -235,11 +235,40 @@ class VoterClient(
         submit("update", "/ballots/update", body)
     }
 
-    /** Your current ballot, found with this device's key against the public records; never asks a server whose it is. */
+    /**
+     * Your current ballot. With a key kept on this device (the opt-in), found
+     * by that key against the public records, asking no server whose it is.
+     * Without one (write-only by default), the reconciled read: a fresh key
+     * the enclave enrolls for this poll asks the reconciling authority which
+     * ballot is this person's; it answers with the ballot id only, and the
+     * choice is read here from the public records. Null after a write-only
+     * cast, or when this person has no live ballot in the poll.
+     */
     suspend fun findMyBallot(pollId: String): LedgerBallot? {
         if (pollId in writeOnlyPolls) return null
-        val key = existingKey(pollId) ?: return null
-        return ownBallot(votes(pollId), key.publicKeyHex, pollId)
+        existingKey(pollId)?.let { key -> ownBallot(votes(pollId), key.publicKeyHex, pollId)?.let { return it } }
+        val id = reconciledRead(pollId) ?: return null
+        return votes(pollId).firstOrNull { it.ballotId == id && !it.superseded }
+    }
+
+    /** POST /recovery/target: the RA's answer, a ballot id or null (core api/server/reconcile_read.go). */
+    private suspend fun reconciledRead(pollId: String): String? {
+        val client = enclave ?: return null
+        val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
+        val key = keyFor(pollId)
+        val scope = tenant?.let { "$it/voting/$pollId" } ?: pollId
+        val (signature, identityHash) = client.attest(userId, device, key.publicKeyHex, scope, ledger)
+        val timestamp = System.currentTimeMillis() / 1000
+        val body = JSONObject()
+            .put("poll_id", pollId).put("identity_hash", identityHash).put("voter_pub_key", key.publicKeyHex)
+            .put("idv_attestation_sig", signature.toHex()).put("timestamp", timestamp)
+            .put("device_sig", Base64.getEncoder().encodeToString(key.sign(reconcileReadMessage(scope, identityHash, timestamp))))
+            .toString().toByteArray()
+        return try {
+            JSONObject(String(postRaw("/recovery/target", body, attestation?.invoke(body)))).optString("submission_id").ifEmpty { null }
+        } catch (e: RelayException) {
+            if (e.status == 404) null else throw e
+        }
     }
 
     suspend fun votes(pollId: String): List<LedgerBallot> {
@@ -397,6 +426,10 @@ class VoterClient(
 
         /** A browser's borrowed credential lasts as long as the relay's longest approval (an hour). */
         const val BROWSER_DELEGATION_MS = 60L * 60 * 1000
+
+        /** What the fresh key signs for the reconciled read (the relay's ReconcileReadMessage). */
+        fun reconcileReadMessage(scope: String, identityHash: String, timestamp: Long): ByteArray =
+            "shyware-recovery-target:v1:$scope:$identityHash:$timestamp".toByteArray(Charsets.UTF_8)
 
         fun ownBallot(votes: List<LedgerBallot>, publicKeyHex: String, pollId: String): LedgerBallot? {
             val commitment = ballotOwnerCommitment(publicKeyHex, pollId)
