@@ -305,10 +305,23 @@ class VoterClient(
         }
     }
 
+    /**
+     * The poll's public ballots. The relay passes the chain's /votes query
+     * through: a map keyed by ballot id. A bare array or {"votes": [...]}
+     * (older relays) is read too, as iOS's VotesResponse and the web's
+     * pickOwnBallot do.
+     */
     suspend fun votes(pollId: String): List<LedgerBallot> {
-        val list = JSONObject(String(get("/polls/$pollId/votes"))).optJSONArray("votes") ?: JSONArray()
-        return List(list.length()) { i ->
-            val v = list.getJSONObject(i)
+        val text = String(get("/polls/$pollId/votes")).trim()
+        val records: List<JSONObject> = when {
+            text.startsWith("[") -> JSONArray(text).let { a -> List(a.length()) { a.getJSONObject(it) } }
+            else -> {
+                val o = JSONObject(text)
+                o.optJSONArray("votes")?.let { a -> List(a.length()) { a.getJSONObject(it) } }
+                    ?: o.keys().asSequence().mapNotNull { o.optJSONObject(it) }.toList()
+            }
+        }
+        return records.map { v ->
             val choices = v.optJSONArray("choices") ?: JSONArray()
             LedgerBallot(v.optString("ballot_id"), List(choices.length()) { choices.getString(it) }, v.optString("voter_pub_key_hash"), v.optBoolean("superseded"))
         }

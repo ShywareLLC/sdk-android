@@ -40,7 +40,7 @@ class ReconciledReadTest {
             val (code, out) = when (req.url.host to req.url.encodedPath) {
                 "enclave.test" to "/attest" -> { attested.add(JSONObject(body!!)); 200 to """{"idv_attestation_sig":"${"aa".repeat(64)}","identity_hash":"${"ee".repeat(32)}"}""" }
                 "relay.test" to "/recovery/target" -> { reads.add(JSONObject(body!!)); if (raAnswer == null) 404 to """{"error":"no vote of yours in this poll"}""" else 200 to """{"submission_id":"$raAnswer"}""" }
-                "relay.test" to "/polls/p1/votes" -> 200 to """{"votes":[{"ballot_id":"b1","choices":["no"],"voter_pub_key_hash":"x","superseded":true},{"ballot_id":"b2","choices":["yes"],"voter_pub_key_hash":"y","superseded":false}]}"""
+                "relay.test" to "/polls/p1/votes" -> 200 to """{"b1":{"ballot_id":"b1","choices":["no"],"voter_pub_key_hash":"x","superseded":true},"b2":{"ballot_id":"b2","choices":["yes"],"voter_pub_key_hash":"y"}}"""
                 else -> 200 to "{}"
             }
             Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code).message("x")
