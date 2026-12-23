@@ -162,6 +162,11 @@ class OrgClient(
             .apply { durationSeconds?.let { put("duration_seconds", it) } })
     /** Closes a proposal (an open-ended one, or a deadline one early); proposers may close. */
     suspend fun closeProposal(orgId: String, pollId: String) = obj("POST", "$prefix/${id(orgId)}/proposals/${id(pollId)}/close")
+    /** Reopens a closed proposal; without a duration it runs until closed again. */
+    suspend fun reopenProposal(orgId: String, pollId: String, durationSeconds: Long? = null) =
+        obj("POST", "$prefix/${id(orgId)}/proposals/${id(pollId)}/reopen", JSONObject().apply { durationSeconds?.let { put("duration_seconds", it) } })
+    /** Deletes the proposal and all its records, on the chain and off it. */
+    suspend fun deleteProposal(orgId: String, pollId: String) = obj("DELETE", "$prefix/${id(orgId)}/proposals/${id(pollId)}")
     suspend fun records(orgId: String, pollId: String) = obj("GET", "$prefix/${id(orgId)}/proposals/${id(pollId)}/records")
     suspend fun fetchGrant(orgId: String, pollId: String, holderRef: String) =
         obj("POST", "$prefix/${id(orgId)}/proposals/${id(pollId)}/grant", JSONObject().put("holder_ref", holderRef))
