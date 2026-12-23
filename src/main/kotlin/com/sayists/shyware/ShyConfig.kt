@@ -80,6 +80,9 @@ data class ReceiptsConfig(
     /** ISO 3166-1 alpha-2 country codes considered high-risk. The calling app resolves
      *  the device IP to a country code and sets network.hostile = true if present. */
     @SerialName("high_risk_region_blocklist") val highRiskRegionBlocklist: List<String> = emptyList(),
+    /** Opt-in: keep each poll's signing key on the device across sessions, so the app can find and
+     *  change its own ballot later. Off (the default), keys live for the session only, write-only. */
+    @SerialName("local_key_persistence") val localKeyPersistence: Boolean = false,
 )
 
 @Serializable

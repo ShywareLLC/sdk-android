@@ -45,6 +45,11 @@ class MemorySecretStore : SecretStore {
  * attests only its public half, so it can't forge a ballot.
  */
 class VoterKey internal constructor(private val privateKey: Ed25519PrivateKeyParameters) {
+    internal companion object {
+        /** A fresh key kept only in memory (write-only, the default). */
+        fun random() = VoterKey(Ed25519PrivateKeyParameters(SecureRandom()))
+    }
+
     val publicKeyHex: String = privateKey.generatePublicKey().encoded.toHex()
 
     fun sign(message: ByteArray): ByteArray = Ed25519Signer().run {

@@ -61,6 +61,20 @@ class VoterClient(
     private val ledger: String? = null,
 ) {
     private val keys = VoterKeyStore(store, userId)
+    /**
+     * Write-only is the default: each poll's key lives in memory for this
+     * session and is never written to the device, so a seized phone holds
+     * nothing that finds a ballot on the public ledger. A deployment that
+     * wants the app to show and change votes later opts in with
+     * receipts.local_key_persistence. A key already on the device (an
+     * earlier cast) is still used, so a retry is the same voter.
+     */
+    private val persistKeys = manifest.receipts?.localKeyPersistence == true
+    private val sessionKeys = ConcurrentHashMap<String, VoterKey>()
+    private val writeOnlyPolls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private fun keyFor(pollId: String): VoterKey =
+        if (persistKeys) keys.keyFor(pollId) else keys.existing(pollId) ?: sessionKeys.getOrPut(pollId) { VoterKey.random() }
+    private fun existingKey(pollId: String): VoterKey? = keys.existing(pollId) ?: sessionKeys[pollId]
     private val secrets = store
     private val relay = (manifest.api.submitBaseUrl ?: manifest.api.baseUrl).trimEnd('/')
     private val enclave = manifest.identity.attestationServiceBaseUrl?.let {
@@ -164,7 +178,7 @@ class VoterClient(
 
     /** Builds this device's signed cast for `pollId` (TxTypeBallotCast). */
     suspend fun buildCast(pollId: String, choice: String): Pair<String, String> {
-        val key = keys.keyFor(pollId)
+        val key = keyFor(pollId)
         val nonce = randomHex()
         val (hash, height) = beacon()
         val data = JSONObject()
@@ -194,7 +208,10 @@ class VoterClient(
         // so a retry is still the same voter. Changing it later goes through
         // recovery (the enclave and the reconciling authority), from a phone
         // that passes the posture checks.
-        if (writeOnly && !hadKey) keys.forget(pollId)
+        if (writeOnly) {
+            writeOnlyPolls.add(pollId)
+            if (!hadKey) keys.forget(pollId)
+        }
         return writeOnly
     }
 
@@ -204,7 +221,7 @@ class VoterClient(
      * per-poll key signs, so the chain sees the same voter.
      */
     suspend fun change(pollId: String, newChoice: String?) {
-        val key = keys.existing(pollId) ?: keys.keyFor(pollId)
+        val key = existingKey(pollId) ?: keyFor(pollId)
         val nonce = randomHex()
         val (hash, height) = beacon()
         val choices = listOfNotNull(newChoice)
@@ -220,7 +237,8 @@ class VoterClient(
 
     /** Your current ballot, found with this device's key against the public records; never asks a server whose it is. */
     suspend fun findMyBallot(pollId: String): LedgerBallot? {
-        val key = keys.existing(pollId) ?: return null
+        if (pollId in writeOnlyPolls) return null
+        val key = existingKey(pollId) ?: return null
         return ownBallot(votes(pollId), key.publicKeyHex, pollId)
     }
 

@@ -16,17 +16,21 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** A write-only cast leaves no key that could find the ballot on the public ledger (as iOS's VotingClient.voterKey). */
+/**
+ * Write-only is the default: no poll key is written to the device unless the
+ * manifest opts in (receipts.local_key_persistence); a write-only cast leaves
+ * no key that could find the ballot on the public ledger (as iOS's VotingClient.voterKey).
+ */
 class WriteOnlyKeyTest {
-    private val manifest = Json { ignoreUnknownKeys = true }.decodeFromString<ShyConfig>(
-        """{"contract_version": "shyvoting-v1", "app": {"id": "seda-haqq", "name": "Seda Haqq"}, "domains": {}, "api": {"base_url": "https://relay.test", "auth_scheme": "none"},
+    private fun manifest(persist: Boolean) = Json { ignoreUnknownKeys = true }.decodeFromString<ShyConfig>(
+        """{"contract_version": "shyvoting-v1", "receipts": {"match_store": "canonical", "user_access": "gated_recovery", "double_vote_enforcement": "voter_registry_only", "local_key_persistence": $persist}, "app": {"id": "seda-haqq", "name": "Seda Haqq"}, "domains": {}, "api": {"base_url": "https://relay.test", "auth_scheme": "none"},
            "identity": {"provider": "didit"}, "anon_layer": {"sdk_id": "shyware-web-v1", "black_box_required": true, "required_flows": []},
            "signing": {"required": true, "backend": "local_ed25519"},
            "deployment": {"deployment_tier": "community", "default_posture": "recoverable", "submission_dispatch": "direct",
              "runtime_fallbacks": {"write_only_on_missing_play_integrity": false, "write_only_on_hostile_network": true, "write_only_on_untrusted_device_attestation": false}}}""")
 
-    private fun client(store: SecretStore, writeOnly: Boolean) = VoterClient(
-        manifest,
+    private fun client(store: SecretStore, writeOnly: Boolean, persist: Boolean = true) = VoterClient(
+        manifest(persist),
         OkHttpClient.Builder().addInterceptor { chain ->
             val path = chain.request().url.encodedPath
             val body = when (path) {
@@ -54,6 +58,13 @@ class WriteOnlyKeyTest {
         val store = MemorySecretStore()
         assertFalse(client(store, writeOnly = false).cast("p1", "yes"))
         assertTrue(hasKey(store))
+    }
+
+    @Test fun byDefaultNoKeyIsWrittenToTheDevice() = runBlocking {
+        val store = MemorySecretStore()
+        assertFalse(client(store, writeOnly = false, persist = false).cast("p1", "yes"))
+        assertFalse(hasKey(store))
+        assertTrue(store.keys().isEmpty())
     }
 
     @Test fun anEarlierKeyStaysSoARetryIsTheSameVoter() = runBlocking {
