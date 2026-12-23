@@ -160,6 +160,8 @@ class OrgClient(
     suspend fun openProposal(orgId: String, question: String, options: List<String>, votingMethod: String = "plurality", durationSeconds: Long? = null) =
         obj("POST", "$prefix/${id(orgId)}/proposals", JSONObject().put("question", question).put("options", JSONArray(options)).put("voting_method", votingMethod)
             .apply { durationSeconds?.let { put("duration_seconds", it) } })
+    /** Closes a proposal (an open-ended one, or a deadline one early); proposers may close. */
+    suspend fun closeProposal(orgId: String, pollId: String) = obj("POST", "$prefix/${id(orgId)}/proposals/${id(pollId)}/close")
     suspend fun records(orgId: String, pollId: String) = obj("GET", "$prefix/${id(orgId)}/proposals/${id(pollId)}/records")
     suspend fun fetchGrant(orgId: String, pollId: String, holderRef: String) =
         obj("POST", "$prefix/${id(orgId)}/proposals/${id(pollId)}/grant", JSONObject().put("holder_ref", holderRef))
