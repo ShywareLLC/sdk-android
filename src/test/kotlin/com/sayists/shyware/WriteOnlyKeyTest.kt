@@ -74,4 +74,39 @@ class WriteOnlyKeyTest {
         assertEquals(earlier, VoterKeyStore(store, "seda-haqq:u1").existing("p1")?.publicKeyHex)
         assertNotNull(earlier)
     }
+
+    // The wipe is the read-cache switch: on keeps keys, off erases them.
+    @Test fun turningTheReadCacheOnKeepsThisSessionsKey() = runBlocking {
+        val store = MemorySecretStore()
+        val c = client(store, writeOnly = false, persist = false)
+        assertFalse(c.readCache)
+        c.cast("p1", "yes")
+        assertFalse(hasKey(store))
+        c.setReadCache(true)
+        assertTrue(hasKey(store))
+        assertTrue(client(store, writeOnly = false, persist = false).readCache)
+    }
+
+    @Test fun turningTheReadCacheOffIsTheWipe() = runBlocking {
+        val store = MemorySecretStore()
+        val c = client(store, writeOnly = false, persist = true)
+        assertTrue(c.readCache)
+        c.cast("p1", "yes")
+        assertTrue(hasKey(store))
+        c.setReadCache(false)
+        assertFalse(hasKey(store))
+        assertTrue(store.keys().none { it.startsWith("voter-key:") })
+        val later = client(store, writeOnly = false, persist = true)
+        assertFalse(later.readCache)
+        later.cast("p2", "no")
+        assertTrue(store.keys().none { it.startsWith("voter-key:") })
+    }
+
+    @Test fun aWriteOnlyPollIsNeverCached() = runBlocking {
+        val store = MemorySecretStore()
+        val c = client(store, writeOnly = true, persist = false)
+        c.cast("p1", "yes")
+        c.setReadCache(true)
+        assertFalse(hasKey(store))
+    }
 }

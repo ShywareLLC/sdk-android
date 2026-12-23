@@ -52,6 +52,8 @@ class VoterKey internal constructor(private val privateKey: Ed25519PrivateKeyPar
 
     val publicKeyHex: String = privateKey.generatePublicKey().encoded.toHex()
 
+    internal fun seedHex(): String = privateKey.encoded.toHex()
+
     fun sign(message: ByteArray): ByteArray = Ed25519Signer().run {
         init(true, privateKey)
         update(message, 0, message.size)
@@ -78,6 +80,9 @@ class VoterKeyStore(private val store: SecretStore, private val scope: String) {
     fun pollIds(): List<String> = store.keys().filter { it.startsWith("voter-key:$scope:") }.map { it.removePrefix("voter-key:$scope:") }
 
     fun forget(pollId: String) = store.remove(key(pollId))
+
+    /** Keeps a key made in memory (the read cache turned on mid-session). */
+    fun store(pollId: String, voterKey: VoterKey) = store.put(key(pollId), voterKey.seedHex())
 }
 
 /**

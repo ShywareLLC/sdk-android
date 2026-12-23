@@ -64,16 +64,50 @@ class VoterClient(
     /**
      * Write-only is the default: each poll's key lives in memory for this
      * session and is never written to the device, so a seized phone holds
-     * nothing that finds a ballot on the public ledger. A deployment that
-     * wants the app to show and change votes later opts in with
-     * receipts.local_key_persistence. A key already on the device (an
-     * earlier cast) is still used, so a retry is the same voter.
+     * nothing that finds a ballot on the public ledger. Keeping keys is the
+     * read cache ([readCache], [setReadCache]). A key already on the device
+     * (an earlier cast) is still used, so a retry is the same voter.
      */
-    private val persistKeys = manifest.receipts?.localKeyPersistence == true
+    private val readCacheFlag = "read-cache:$userId"
     private val sessionKeys = ConcurrentHashMap<String, VoterKey>()
     private val writeOnlyPolls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * The persistent read cache: whether this device keeps its poll keys, so
+     * the app can show and change votes without the reconciling authority.
+     * The person's choice, stored on the device; without one, the manifest's
+     * receipts.local_key_persistence (default off). The panic wipe
+     * ([ShywareWipe.erase]) removes the choice with everything else.
+     */
+    val readCache: Boolean
+        get() = when (secrets.get(readCacheFlag)) {
+            "on" -> true
+            "off" -> false
+            else -> manifest.receipts?.localKeyPersistence == true
+        }
+
+    /**
+     * Turns the read cache on or off. On: this session's keys (except for
+     * polls the relay made write-only) and every later key are kept on the
+     * device. Off is the wipe: every poll key this device holds, stored or in
+     * memory, is erased, and the device is write-only again. A vote cast
+     * before stays on the ledger; finding it again goes through the
+     * reconciled read ([findMyBallot]) after a fresh enclave attestation.
+     */
+    fun setReadCache(enabled: Boolean) {
+        if (enabled) {
+            secrets.put(readCacheFlag, "on")
+            sessionKeys.forEach { (pollId, key) -> if (pollId !in writeOnlyPolls) keys.store(pollId, key) }
+        } else {
+            secrets.put(readCacheFlag, "off")
+            keys.pollIds().forEach { keys.forget(it) }
+            sessionKeys.clear()
+        }
+    }
+
     private fun keyFor(pollId: String): VoterKey =
-        if (persistKeys) keys.keyFor(pollId) else keys.existing(pollId) ?: sessionKeys.getOrPut(pollId) { VoterKey.random() }
+        if (readCache && pollId !in writeOnlyPolls) keys.keyFor(pollId)
+        else keys.existing(pollId) ?: sessionKeys.getOrPut(pollId) { VoterKey.random() }
     private fun existingKey(pollId: String): VoterKey? = keys.existing(pollId) ?: sessionKeys[pollId]
     private val secrets = store
     private val relay = (manifest.api.submitBaseUrl ?: manifest.api.baseUrl).trimEnd('/')
