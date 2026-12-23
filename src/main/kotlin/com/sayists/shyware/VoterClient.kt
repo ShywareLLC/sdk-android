@@ -202,12 +202,21 @@ class VoterClient(
         return status.getString("latest_block_hash").lowercase() to status.getString("latest_block_height").toLong()
     }
 
-    private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject) {
+    // signed: the device message both halves sign. With it, the key goes to
+    // the enclave hybrid, and when the enclave binds its ML-DSA-65 half the
+    // ballot carries voter_pub_key_pq, voter_sig_pq and idv_attestation_sig_pq.
+    private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject, signed: ByteArray? = null) {
         val client = enclave ?: return
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
-        val (signature, identityHash) = client.attest(userId, device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger)
-        data.put("idv_attestation_sig", Base64.getEncoder().encodeToString(signature))
-        data.put("identity_hash", identityHash)
+        val pq = signed?.let { key.pq }
+        val a = client.attestKey(userId, device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger, pq?.publicKeyHex)
+        data.put("idv_attestation_sig", Base64.getEncoder().encodeToString(a.signature))
+        data.put("identity_hash", a.identityHash)
+        if (pq != null && signed != null && a.signaturePqBase64 != null) {
+            data.put("voter_pub_key_pq", pq.publicKeyHex)
+            data.put("voter_sig_pq", Base64.getEncoder().encodeToString(pq.sign(signed)))
+            data.put("idv_attestation_sig_pq", a.signaturePqBase64)
+        }
     }
 
     /** Builds this device's signed cast for `pollId` (TxTypeBallotCast). */
@@ -220,7 +229,7 @@ class VoterClient(
             .put("beacon_block_hash", hash).put("beacon_block_height", height).put("timestamp", System.currentTimeMillis() / 1000)
             .put("voter_pub_key", key.publicKeyHex)
             .put("voter_sig", Base64.getEncoder().encodeToString(key.sign(BallotSigMessage.cast(nonce, pollId, listOf(choice)))))
-        attested(pollId, key, data)
+        attested(pollId, key, data, BallotSigMessage.cast(nonce, pollId, listOf(choice)))
         return JSONObject().put("type", 2).put("signature", "AQ==").put("data", data).toString() to deriveBallotId(hash, nonce)
     }
 
@@ -264,7 +273,7 @@ class VoterClient(
             .put("beacon_block_hash", hash).put("beacon_block_height", height).put("timestamp", System.currentTimeMillis() / 1000)
             .put("voter_pub_key", key.publicKeyHex)
             .put("voter_sig", Base64.getEncoder().encodeToString(key.sign(BallotSigMessage.update(nonce, pollId, choices))))
-        attested(pollId, key, body)
+        attested(pollId, key, body, BallotSigMessage.update(nonce, pollId, choices))
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
         submit("update", "/ballots/update", body)
     }

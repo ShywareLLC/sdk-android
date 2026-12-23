@@ -1,5 +1,7 @@
 package com.sayists.shyware
 
+import java.security.MessageDigest
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -47,15 +49,27 @@ class EnclaveClient(
     }
 
     /** POST /attest: the enclave's signature over this poll's ballot key, and the identity hash. */
-    suspend fun attest(userId: String, device: EnrolledDevice, voterPubKeyHex: String, pollId: String, ledger: String? = null): Pair<ByteArray, String> {
+    suspend fun attest(userId: String, device: EnrolledDevice, voterPubKeyHex: String, pollId: String, ledger: String? = null): Pair<ByteArray, String> =
+        attestKey(userId, device, voterPubKeyHex, pollId, ledger).let { it.signature to it.identityHash }
+
+    /** What /attest answers: [signaturePqBase64] is the enclave's ML-DSA-65 binding of a hybrid key, when one was sent. */
+    class KeyAttestation(val signature: ByteArray, val identityHash: String, val signaturePqBase64: String?)
+
+    /**
+     * POST /attest for a key, hybrid when [voterPubKeyPqHex] (its ML-DSA-65
+     * half) is given: the MAC then covers that key's SHA-256 too, so it
+     * can't be swapped on the way in.
+     */
+    suspend fun attestKey(userId: String, device: EnrolledDevice, voterPubKeyHex: String, pollId: String, ledger: String? = null, voterPubKeyPqHex: String? = null): KeyAttestation {
         val timestamp = timestamp()
-        val mac = mac(device.secretHex, listOf("shyware-ballot-key-request-v1", userId, device.deviceId, voterPubKeyHex, pollId, timestamp))
+        val pqLine = voterPubKeyPqHex?.let { listOf("pq:" + MessageDigest.getInstance("SHA-256").digest(it.hexToBytes() ?: error("voter_pub_key_pq must be hex")).toHex()) } ?: emptyList()
+        val mac = mac(device.secretHex, listOf("shyware-ballot-key-request-v1", userId, device.deviceId, voterPubKeyHex, pollId, timestamp) + pqLine)
         val out = post("/attest", mapOf(
             "user_id" to userId, "device_id" to device.deviceId, "voter_pub_key" to voterPubKeyHex, "poll_id" to pollId,
             "timestamp" to timestamp, "mac" to mac, "identity_key" to device.identityKeyHex,
-        ) + (ledger?.let { mapOf("ledger" to it) } ?: emptyMap()))
+        ) + (ledger?.let { mapOf("ledger" to it) } ?: emptyMap()) + (voterPubKeyPqHex?.let { mapOf("voter_pub_key_pq" to it) } ?: emptyMap()))
         val signature = out.getString("idv_attestation_sig").hexToBytes() ?: throw IllegalStateException("Enclave returned a non-hex signature")
-        return signature to out.getString("identity_hash")
+        return KeyAttestation(signature, out.getString("identity_hash"), out.optString("idv_attestation_sig_pq").takeIf { it.isNotEmpty() })
     }
 
     /**
