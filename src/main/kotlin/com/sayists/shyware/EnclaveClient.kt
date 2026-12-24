@@ -57,7 +57,7 @@ class EnclaveClient(
 
     /**
      * POST /attest for a key, hybrid when [voterPubKeyPqHex] (its ML-DSA-65
-     * half) is given: the MAC then covers that key's SHA-256 too, so it
+     * public key) is given: the MAC then covers that key's SHA-256 too, so it
      * can't be swapped on the way in.
      */
     suspend fun attestKey(userId: String, device: EnrolledDevice, voterPubKeyHex: String, pollId: String, ledger: String? = null, voterPubKeyPqHex: String? = null): KeyAttestation {

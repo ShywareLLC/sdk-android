@@ -48,7 +48,7 @@ class MemorySecretStore : SecretStore {
  * A voter's Ed25519 key for one poll: generated on this device, kept here,
  * reused for every cast and change of that poll (a different key would be a
  * different voter to the chain), never sent anywhere. The IDV enclave
- * attests only its public half, so it can't forge a ballot.
+ * attests only its public key, so it can't forge a ballot.
  */
 class VoterKey internal constructor(private val privateKey: Ed25519PrivateKeyParameters) {
     internal companion object {
@@ -66,15 +66,15 @@ class VoterKey internal constructor(private val privateKey: Ed25519PrivateKeyPar
         generateSignature()
     }
 
-    /** The ML-DSA-65 half of this hybrid key (see [VoterPqKey]). */
+    /** The ML-DSA-65 key of this hybrid pair (see [VoterPqKey]). */
     val pq: VoterPqKey by lazy { VoterPqKey.fromEd25519Seed(privateKey.encoded) }
 }
 
 /**
- * The ML-DSA-65 (FIPS 204) half of a hybrid voter key: its seed is
+ * The ML-DSA-65 (FIPS 204) key of a hybrid voter key: its seed is
  * HKDF-SHA256(Ed25519 seed, info "shyware-voter-mldsa65-v1"), the same on
  * web and iOS. A quantum adversary holding the Ed25519 public key recovers
- * its secret scalar (SHA-512 of the seed), never the seed, so this half
+ * its secret scalar (SHA-512 of the seed), never the seed, so this key
  * stays out of reach. Nothing extra is stored.
  */
 class VoterPqKey private constructor(private val privateKey: MLDSAPrivateKeyParameters) {
@@ -92,7 +92,7 @@ class VoterPqKey private constructor(private val privateKey: MLDSAPrivateKeyPara
     /** Raw FIPS 204 public key (1952 bytes), hex: voter_pub_key_pq. */
     val publicKeyHex: String = privateKey.publicKeyParameters.encoded.toHex()
 
-    /** Pure ML-DSA-65, empty context, over the same bytes the Ed25519 half signs. */
+    /** Pure ML-DSA-65, empty context, over the same bytes the Ed25519 key signs. */
     fun sign(message: ByteArray): ByteArray = MLDSASigner().run {
         init(true, privateKey)
         update(message, 0, message.size)

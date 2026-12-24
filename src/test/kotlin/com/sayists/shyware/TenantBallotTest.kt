@@ -69,7 +69,7 @@ class TenantBallotTest {
             update(msg, 0, msg.size)
             verifySignature(Base64.getDecoder().decode(d.getString("voter_sig_pq")))
         }
-        assertTrue("the ML-DSA-65 half signs the same device message", ok)
+        assertTrue("the ML-DSA-65 key signs the same device message", ok)
         assertTrue(verify(key.publicKeyHex, msg, d.getString("voter_sig")))
     }
 }

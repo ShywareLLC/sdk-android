@@ -24,8 +24,8 @@ import java.util.Base64
 //      queues the envelope; only the admission gate publishes it.
 //
 // Keep each poll's key: it owns the ballot. After an erase the ballot stays
-// counted; recoverAndChange changes it with a new key, the enclave signing the
-// identity half and the tenant's reconciling authority the other.
+// counted; recoverAndChange changes it with a new key, the enclave giving its
+// identity approval and the tenant's reconciling authority its co-signature.
 
 object TenantBallot {
     fun scope(tenant: String, pollId: String): String {
@@ -46,7 +46,7 @@ object TenantBallot {
     private fun nonce() = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
     private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
 
-    // msg: the device message; both halves sign it. A hybrid enrollment
+    // msg: the device message; both keys sign it. A hybrid enrollment
     // (the enclave bound key.pq) adds voter_pub_key_pq, voter_sig_pq and
     // idv_attestation_sig_pq.
     private fun base(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, msg: ByteArray) = JSONObject().apply {
@@ -75,7 +75,7 @@ object TenantBallot {
         return Ballot(JSONObject().put("type", 2).put("data", data), submissionId(beacon.hash.lowercase(), n))
     }
 
-    /** An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: both halves, after an erase. */
+    /** An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: the enclave's identity approval and the RA's co-signature, after an erase. */
     fun change(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>, oldSubmissionId: String,
                recoveryAuthorization: JSONObject? = null): Ballot {
         val n = nonce()
@@ -107,7 +107,7 @@ object TenantBallot {
             .put("scoping_id", pollId).put("identity_hash", d.getString("identity_hash")).put("old_submission_id", old)
             .put("voter_pub_key", key.publicKeyHex).put("new_submission_nonce", d.getString("new_submission_nonce")).put("new_choices", d.getJSONArray("new_choices")))
         val co = org.cosignRecovery(approval)
-        // The RA's ML-DSA-65 half too, when its manifest names a partner.
+        // The RA's ML-DSA-65 signature too, when its manifest names a partner.
         d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature"))
             .apply { co.optString("reconciliation_signature_pq").ifEmpty { null }?.let { put("reconciliation_signature_pq", it) } })
         org.submitBallot(draft.envelope)

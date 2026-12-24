@@ -48,7 +48,7 @@ data class DiditDevice(val userId: String, val deviceId: String, val secretHex: 
 }
 
 /** What the enclave signed for one device key and scope. */
-/** signaturePqBase64: idv_attestation_sig_pq, when the enclave bound a hybrid key's ML-DSA-65 half. */
+/** signaturePqBase64: idv_attestation_sig_pq, when the enclave bound a hybrid pair's ML-DSA-65 public key. */
 data class ScopeAttestation(val identityHash: String, val signatureHex: String, val signedScope: String?, val weight: Int? = null,
                             val signaturePqBase64: String? = null) {
     /** Base64, as the chain takes it. */
@@ -85,7 +85,7 @@ object TenantEnrollment {
      * The device's proof for one request: an HMAC with its credential over the
      * key and scope (`shyware-ballot-key-request-v1`), fresh at the enclave.
      */
-    /** devicePqPubHex: a hybrid key's ML-DSA-65 half (hex); the MAC then covers its SHA-256 too. */
+    /** devicePqPubHex: a hybrid pair's ML-DSA-65 public key (hex); the MAC then covers its SHA-256 too. */
     fun deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date(), devicePqPubHex: String? = null): Map<String, String> {
         val timestamp = timestamp(now)
         val pqLine = devicePqPubHex?.let { listOf("pq:" + MessageDigest.getInstance("SHA-256").digest(it.hexToBytes() ?: error("devicePqPubHex must be hex")).toHex()) } ?: emptyList()
@@ -202,7 +202,7 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
     }
 
     /**
-     * The enclave's identity half of a recovery update after an erase
+     * The enclave's identity approval of a recovery update after an erase
      * (/recovery/tenant/authorize), proven with the Didit device credential for
      * the new key. Returns {payload, identity_signature}.
      */

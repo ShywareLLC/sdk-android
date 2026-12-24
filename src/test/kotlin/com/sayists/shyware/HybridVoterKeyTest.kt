@@ -22,7 +22,7 @@ import java.util.Base64
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-/** Hybrid voter keys: the ML-DSA-65 half, derived as on web and iOS, attested and signed next to the Ed25519 one. */
+/** Hybrid voter keys: the ML-DSA-65 key, derived as on web and iOS, attested and signed next to the Ed25519 key. */
 class HybridVoterKeyTest {
     private fun sha256Hex(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
 

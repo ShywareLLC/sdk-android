@@ -32,7 +32,7 @@ class RelayException(val status: Int, message: String) : Exception(message)
 /**
  * The Android voter, as the iOS SDK's VotingClient: this device builds and
  * signs every ballot itself with a per-poll Ed25519 key, the IDV enclave
- * attests only that key's public half, and the relay never sees a private
+ * attests only that public key, and the relay never sees a private
  * key. Each submission carries this device's presence verdict and a Play
  * Integrity token bound to the exact bytes sent; in a location-gated
  * deployment the relay decides the ballot's posture from them
@@ -206,8 +206,8 @@ class VoterClient(
         return status.getString("latest_block_hash").lowercase() to status.getString("latest_block_height").toLong()
     }
 
-    // signed: the device message both halves sign. With it, the key goes to
-    // the enclave hybrid, and when the enclave binds its ML-DSA-65 half the
+    // signed: the device message both keys sign. With it, the key goes to
+    // the enclave hybrid, and when the enclave binds its ML-DSA-65 key the
     // ballot carries voter_pub_key_pq, voter_sig_pq and idv_attestation_sig_pq.
     private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject, signed: ByteArray? = null) {
         val client = enclave ?: return
