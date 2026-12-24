@@ -98,7 +98,29 @@ data class DeploymentConfig(
     @SerialName("cover_traffic_rate") val coverTrafficRate: Double? = null,
     /** The relay decides posture from proven location (core posture_gate.go). */
     @SerialName("location_gated_posture") val locationGatedPosture: Boolean = false,
+    /** "shared": this deployment is a tenant on a shared ledger ([ShyConfig.ledgerTenant]). */
+    @SerialName("ledger_tenancy") val ledgerTenancy: String? = null,
+    @SerialName("deployment_tier") val deploymentTier: String? = null,
+    /** The shared ledger's name at the enclave, when not the community tier's ("community"). */
+    @SerialName("ledger_name") val ledgerName: String? = null,
 )
+
+/** A tenant on a shared ledger: its scopes are "<tenant>/<core>/<id>" on [ledger]. */
+data class LedgerTenant(val tenant: String, val ledger: String)
+
+/**
+ * Where this deployment's scopes live; the same rule as the web SDK
+ * (clients/utilities/tenancy.js) and sdk-ios (ShyConfig.ledgerTenant).
+ * Null for a dedicated chain (Thumbprint): scopes are the poll id alone.
+ */
+fun ShyConfig.ledgerTenant(): LedgerTenant? {
+    val d = deployment
+    if (d.ledgerTenancy != "shared") return null
+    require(Regex("^[a-z0-9][a-z0-9_-]{0,62}$").matches(app.id)) { "A shared-ledger manifest needs a valid app.id (its tenant id)" }
+    val ledger = d.ledgerName ?: if (d.deploymentTier == "community") "community" else null
+    requireNotNull(ledger) { "A shared-ledger manifest needs deployment.deployment_tier \"community\" or deployment.ledger_name" }
+    return LedgerTenant(app.id, ledger)
+}
 
 @Serializable
 data class RuntimeFallbacks(

@@ -55,11 +55,15 @@ class VoterClient(
      * A tenant on a shared ledger (e.g. "seda-haqq" on "community"): ballot
      * keys are attested for the scope "<tenant>/voting/<poll>" on that ledger,
      * the scope the tenant's relay checks. Null (Thumbprint's own ledger): the
-     * poll id alone, as before.
+     * poll id alone, as before. Defaults to what the manifest says
+     * (deployment.ledger_tenancy "shared": app.id on its ledger).
      */
-    private val tenant: String? = null,
-    private val ledger: String? = null,
+    tenant: String? = null,
+    ledger: String? = null,
 ) {
+    /** Explicit arguments win; otherwise the manifest says (ShyConfig.ledgerTenant). */
+    private val tenant: String? = tenant ?: manifest.ledgerTenant()?.tenant
+    private val ledger: String? = ledger ?: manifest.ledgerTenant()?.ledger
     private val keys = VoterKeyStore(store, userId)
     /**
      * Write-only is the default: each poll's key lives in memory for this
