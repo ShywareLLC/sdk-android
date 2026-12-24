@@ -16,6 +16,12 @@ class LedgerTenantTest {
         assertEquals(LedgerTenant("seda-haqq", "community"), manifest("$repo/Consumers/SEDA_HAQQ/shyconfig.json").ledgerTenant())
     }
 
+    @Test fun parseReadsTheManifestAndIgnoresFieldsTheSdkDoesNotModel() {
+        val seda = ShyConfig.parse(File("$repo/Consumers/SEDA_HAQQ/shyconfig.json").readText())
+        assertEquals("https://relay.sedahaqq.com", seda.api.baseUrl)
+        assertEquals(LedgerTenant("seda-haqq", "community"), seda.ledgerTenant())
+    }
+
     @Test fun thumbprintsOwnChainHasNoTenant() {
         assertNull(manifest("$repo/Consumers/POP-U-LIST/mobile/android/app/src/main/assets/shyconfig.json").ledgerTenant())
     }

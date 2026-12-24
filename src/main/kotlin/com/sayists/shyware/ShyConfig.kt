@@ -24,7 +24,14 @@ data class ShyConfig(
     val sealer: SealerConfig? = null,
     val stream: StreamConfig? = null,
     val lots: LotsConfig? = null,
-)
+) {
+    companion object {
+        private val lenient = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
+        /** A deployment's shyconfig.json (fields this SDK doesn't model are ignored). */
+        fun parse(json: String): ShyConfig = lenient.decodeFromString(serializer(), json)
+    }
+}
 
 @Serializable
 data class AppConfig(
