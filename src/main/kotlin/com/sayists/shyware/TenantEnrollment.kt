@@ -48,7 +48,9 @@ data class DiditDevice(val userId: String, val deviceId: String, val secretHex: 
 }
 
 /** What the enclave signed for one device key and scope. */
-data class ScopeAttestation(val identityHash: String, val signatureHex: String, val signedScope: String?, val weight: Int? = null) {
+/** signaturePqBase64: idv_attestation_sig_pq, when the enclave bound a hybrid key's ML-DSA-65 half. */
+data class ScopeAttestation(val identityHash: String, val signatureHex: String, val signedScope: String?, val weight: Int? = null,
+                            val signaturePqBase64: String? = null) {
     /** Base64, as the chain takes it. */
     val signatureBase64: String get() = Base64.getEncoder().encodeToString(signatureHex.hexToBytes() ?: ByteArray(0))
 }
@@ -83,9 +85,11 @@ object TenantEnrollment {
      * The device's proof for one request: an HMAC with its credential over the
      * key and scope (`shyware-ballot-key-request-v1`), fresh at the enclave.
      */
-    fun deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date()): Map<String, String> {
+    /** devicePqPubHex: a hybrid key's ML-DSA-65 half (hex); the MAC then covers its SHA-256 too. */
+    fun deviceProof(device: DiditDevice, devicePubHex: String, scope: String, now: Date = Date(), devicePqPubHex: String? = null): Map<String, String> {
         val timestamp = timestamp(now)
-        val mac = EnclaveClient.mac(device.secretHex, listOf("shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp))
+        val pqLine = devicePqPubHex?.let { listOf("pq:" + MessageDigest.getInstance("SHA-256").digest(it.hexToBytes() ?: error("devicePqPubHex must be hex")).toHex()) } ?: emptyList()
+        val mac = EnclaveClient.mac(device.secretHex, listOf("shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp) + pqLine)
         return mapOf("user_id" to device.userId, "device_id" to device.deviceId, "timestamp" to timestamp, "mac" to mac, "identity_key" to device.identityKeyHex)
     }
 
@@ -152,10 +156,10 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
     }
 
     /** The enclave's statement for one device key and scope (Didit tenants, and the recovery scope on identus tenants). */
-    suspend fun attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?): ScopeAttestation {
-        val proof = TenantEnrollment.deviceProof(device, devicePubHex, scope)
+    suspend fun attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?, devicePqPubHex: String? = null): ScopeAttestation {
+        val proof = TenantEnrollment.deviceProof(device, devicePubHex, scope, devicePqPubHex = devicePqPubHex)
         val body = proof - "identity_key" + mapOf("voter_pub_key" to devicePubHex, "poll_id" to scope, "identity_key" to proof.getValue("identity_key")) +
-            (ledger?.let { mapOf("ledger" to it) } ?: emptyMap())
+            (ledger?.let { mapOf("ledger" to it) } ?: emptyMap()) + (devicePqPubHex?.let { mapOf("voter_pub_key_pq" to it) } ?: emptyMap())
         return attestation(post("/attest", body))
     }
 
@@ -168,10 +172,11 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
     }
 
     /** Checks once whether the holder's presentation was verified: null while pending. */
-    suspend fun checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String, grant: JSONObject? = null): ScopeAttestation? {
-        val body: Map<String, Any> = TenantEnrollment.deviceProof(device, devicePubHex, scope) +
+    suspend fun checkPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String, grant: JSONObject? = null,
+                                  devicePqPubHex: String? = null): ScopeAttestation? {
+        val body: Map<String, Any> = TenantEnrollment.deviceProof(device, devicePubHex, scope, devicePqPubHex = devicePqPubHex) +
             mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex, "presentation_id" to presentationId) +
-            (grant?.let { mapOf("grant" to it) } ?: emptyMap())
+            (grant?.let { mapOf("grant" to it) } ?: emptyMap()) + (devicePqPubHex?.let { mapOf("voter_pub_key_pq" to it) } ?: emptyMap())
         val (status, out) = postJson(http, base + "/identus/attest", body)
         if (status == 202) return null
         if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
@@ -180,10 +185,10 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
 
     /** Polls [checkPresentation] until the holder answers (default every 2 s, up to 60 s). */
     suspend fun awaitPresentation(ledger: String, scope: String, device: DiditDevice, devicePubHex: String, presentationId: String,
-                                  intervalMs: Long = 2000, timeoutMs: Long = 60000, grant: JSONObject? = null): ScopeAttestation {
+                                  intervalMs: Long = 2000, timeoutMs: Long = 60000, grant: JSONObject? = null, devicePqPubHex: String? = null): ScopeAttestation {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
-            checkPresentation(ledger, scope, device, devicePubHex, presentationId, grant)?.let { return it }
+            checkPresentation(ledger, scope, device, devicePubHex, presentationId, grant, devicePqPubHex)?.let { return it }
             if (System.currentTimeMillis() + intervalMs > deadline) throw EnrollmentRefusal(0, "timeout", "The credential wasn't presented in time.")
             delay(intervalMs)
         }
@@ -192,7 +197,8 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
     private fun attestation(out: JSONObject): ScopeAttestation {
         val ih = out.optString("identity_hash"); val sig = out.optString("idv_attestation_sig")
         if (ih.isEmpty() || sig.hexToBytes() == null) throw EnrollmentRefusal(200, null, "unexpected attestation response")
-        return ScopeAttestation(ih, sig, out.optString("signed_scope").ifEmpty { null }, if (out.has("weight")) out.optInt("weight") else null)
+        return ScopeAttestation(ih, sig, out.optString("signed_scope").ifEmpty { null }, if (out.has("weight")) out.optInt("weight") else null,
+            out.optString("idv_attestation_sig_pq").ifEmpty { null })
     }
 
     /**

@@ -55,4 +55,21 @@ class TenantBallotTest {
         assertTrue(verify(key.publicKeyHex, "shyware-recovery-target:v1:bigglom/voting/o1-p:${"11".repeat(32)}:77".toByteArray(), body.getString("device_sig")))
         assertEquals(3, body.getInt("weight"))
     }
+
+    @Test fun hybridEnrollmentAddsBothPqHalves() {
+        val key = store.keyFor("o1-p")
+        val plain = TenantBallot.cast("o1-p", key, enrollment, beacon, listOf("yes")).envelope.getJSONObject("data")
+        assertFalse(plain.has("voter_pub_key_pq"))
+        val d = TenantBallot.cast("o1-p", key, enrollment.copy(signaturePqBase64 = "cHE="), beacon, listOf("yes")).envelope.getJSONObject("data")
+        assertEquals(key.pq.publicKeyHex, d.getString("voter_pub_key_pq"))
+        assertEquals("cHE=", d.getString("idv_attestation_sig_pq"))
+        val msg = BallotSigMessage.cast(d.getString("submission_nonce"), "o1-p", listOf("yes"))
+        val ok = org.bouncycastle.crypto.signers.MLDSASigner().run {
+            init(false, org.bouncycastle.crypto.params.MLDSAPublicKeyParameters(org.bouncycastle.crypto.params.MLDSAParameters.ml_dsa_65, key.pq.publicKeyHex.hexToBytes()))
+            update(msg, 0, msg.size)
+            verifySignature(Base64.getDecoder().decode(d.getString("voter_sig_pq")))
+        }
+        assertTrue("the ML-DSA-65 half signs the same device message", ok)
+        assertTrue(verify(key.publicKeyHex, msg, d.getString("voter_sig")))
+    }
 }

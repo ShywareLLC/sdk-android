@@ -46,7 +46,11 @@ object TenantBallot {
     private fun nonce() = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
     private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
 
-    private fun base(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, sig: ByteArray) = JSONObject().apply {
+    // msg: the device message; both halves sign it. A hybrid enrollment
+    // (the enclave bound key.pq) adds voter_pub_key_pq, voter_sig_pq and
+    // idv_attestation_sig_pq.
+    private fun base(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, msg: ByteArray) = JSONObject().apply {
+        val sig = key.sign(msg)
         put("scoping_id", pollId)
         put("voter_pub_key", key.publicKeyHex)
         put("identity_hash", enrollment.identityHash)
@@ -55,13 +59,18 @@ object TenantBallot {
         put("beacon_block_height", beacon.height)
         put("voter_sig", b64(sig))
         enrollment.weight?.let { put("weight", it) }
+        enrollment.signaturePqBase64?.let {
+            put("voter_pub_key_pq", key.pq.publicKeyHex)
+            put("voter_sig_pq", b64(key.pq.sign(msg)))
+            put("idv_attestation_sig_pq", it)
+        }
     }
 
     /** A new ballot (type 2). */
     fun cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>): Ballot {
         require(choices.isNotEmpty()) { "choices are required" }
         val n = nonce()
-        val data = base(pollId, key, enrollment, beacon, key.sign(BallotSigMessage.cast(n, pollId, choices)))
+        val data = base(pollId, key, enrollment, beacon, BallotSigMessage.cast(n, pollId, choices))
             .put("submission_nonce", n).put("choices", JSONArray(choices))
         return Ballot(JSONObject().put("type", 2).put("data", data), submissionId(beacon.hash.lowercase(), n))
     }
@@ -70,7 +79,7 @@ object TenantBallot {
     fun change(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>, oldSubmissionId: String,
                recoveryAuthorization: JSONObject? = null): Ballot {
         val n = nonce()
-        val data = base(pollId, key, enrollment, beacon, key.sign(BallotSigMessage.update(n, pollId, choices)))
+        val data = base(pollId, key, enrollment, beacon, BallotSigMessage.update(n, pollId, choices))
             .put("old_submission_id", oldSubmissionId).put("new_submission_nonce", n).put("new_choices", JSONArray(choices))
         recoveryAuthorization?.let { data.put("recovery_authorization", it) }
         return Ballot(JSONObject().put("type", 6).put("data", data), submissionId(beacon.hash.lowercase(), n))

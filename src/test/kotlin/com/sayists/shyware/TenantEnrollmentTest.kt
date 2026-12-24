@@ -21,6 +21,12 @@ class TenantEnrollmentTest {
         assertEquals("22".repeat(32), proof["identity_key"])
     }
 
+    @Test fun hybridDeviceProofCoversThePqKeyHash() {
+        // The enclave's own ballotKeyRequestMessage + hmacHex with the pq line.
+        val proof = TenantEnrollment.deviceProof(device, "aa".repeat(32), "bigglom/voting/p1", Date(1797897600000), devicePqPubHex = "ab".repeat(1952))
+        assertEquals("826f953ac163aced4730c5c3a801ddde8fd29724b95fa1d2b0bbb84976d3a444", proof["mac"])
+    }
+
     @Test fun recoveryScopeIsTheTenantsHolderScope() {
         assertEquals("bigglom/recovery/holder", TenantEnrollment.recoveryScope("bigglom"))
     }
