@@ -1,8 +1,6 @@
 package com.sayists.shyware
 
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -33,11 +31,7 @@ class VoterPortTest {
         assertTrue(key.publicKeyHex != keys.keyFor("p2").publicKeyHex)
         assertNull(VoterKeyStore(store, "user-2").existing("p1"))
         val message = BallotSigMessage.cast("n", "p1", listOf("yea"))
-        val verifier = Ed25519Signer().apply {
-            init(false, Ed25519PublicKeyParameters(key.publicKeyHex.hexToBytes()!!, 0))
-            update(message, 0, message.size)
-        }
-        assertTrue(verifier.verifySignature(key.sign(message)))
+        assertTrue(mldsaVerifies(key.publicKeyHex, message, key.sign(message)))
         assertEquals(setOf("p1", "p2"), keys.pollIds().toSet())
     }
 

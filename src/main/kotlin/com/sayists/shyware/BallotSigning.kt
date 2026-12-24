@@ -1,12 +1,7 @@
 package com.sayists.shyware
 
-import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator
-import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
-import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.MLDSAParameters
 import org.bouncycastle.crypto.params.MLDSAPrivateKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.bouncycastle.crypto.signers.MLDSASigner
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -45,54 +40,28 @@ class MemorySecretStore : SecretStore {
 }
 
 /**
- * A voter's Ed25519 key for one poll: generated on this device, kept here,
- * reused for every cast and change of that poll (a different key would be a
- * different voter to the chain), never sent anywhere. The IDV enclave
- * attests only its public key, so it can't forge a ballot.
+ * A voter's ML-DSA-65 (FIPS 204) key for one poll: generated on this device,
+ * kept here as its 32-byte seed, reused for every cast and change of that
+ * poll (a different key would be a different voter to the chain), never sent
+ * anywhere. The IDV enclave attests only its public key, so it can't forge a
+ * ballot. The same seed gives the same key on web, iOS and core.
  */
-class VoterKey internal constructor(private val privateKey: Ed25519PrivateKeyParameters) {
+class VoterKey internal constructor(private val seed: ByteArray) {
+    init { require(seed.size == 32) { "an ML-DSA-65 seed is 32 bytes" } }
+
     internal companion object {
         /** A fresh key kept only in memory (write-only, the default). */
-        fun random() = VoterKey(Ed25519PrivateKeyParameters(SecureRandom()))
+        fun random() = VoterKey(ByteArray(32).also { SecureRandom().nextBytes(it) })
     }
 
-    val publicKeyHex: String = privateKey.generatePublicKey().encoded.toHex()
+    private val privateKey = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, seed.copyOf())
 
-    internal fun seedHex(): String = privateKey.encoded.toHex()
-
-    fun sign(message: ByteArray): ByteArray = Ed25519Signer().run {
-        init(true, privateKey)
-        update(message, 0, message.size)
-        generateSignature()
-    }
-
-    /** The ML-DSA-65 key of this hybrid pair (see [VoterPqKey]). */
-    val pq: VoterPqKey by lazy { VoterPqKey.fromEd25519Seed(privateKey.encoded) }
-}
-
-/**
- * The ML-DSA-65 (FIPS 204) key of a hybrid voter key: its seed is
- * HKDF-SHA256(Ed25519 seed, info "shyware-voter-mldsa65-v1"), the same on
- * web and iOS. A quantum adversary holding the Ed25519 public key recovers
- * its secret scalar (SHA-512 of the seed), never the seed, so this key
- * stays out of reach. Nothing extra is stored.
- */
-class VoterPqKey private constructor(private val privateKey: MLDSAPrivateKeyParameters) {
-    companion object {
-        const val SEED_INFO = "shyware-voter-mldsa65-v1"
-
-        fun fromEd25519Seed(edSeed: ByteArray): VoterPqKey {
-            require(edSeed.size == 32) { "seed must be 32 bytes" }
-            val seed = ByteArray(32)
-            HKDFBytesGenerator(SHA256Digest()).apply { init(HKDFParameters(edSeed, null, SEED_INFO.toByteArray(Charsets.UTF_8))) }.generateBytes(seed, 0, 32)
-            return VoterPqKey(MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, seed)).also { seed.fill(0) }
-        }
-    }
-
-    /** Raw FIPS 204 public key (1952 bytes), hex: voter_pub_key_pq. */
+    /** Raw FIPS 204 public key (1952 bytes), hex: voter_pub_key. */
     val publicKeyHex: String = privateKey.publicKeyParameters.encoded.toHex()
 
-    /** Pure ML-DSA-65, empty context, over the same bytes the Ed25519 key signs. */
+    internal fun seedHex(): String = seed.toHex()
+
+    /** Pure ML-DSA-65, empty context (3309 bytes). */
     fun sign(message: ByteArray): ByteArray = MLDSASigner().run {
         init(true, privateKey)
         update(message, 0, message.size)
@@ -109,12 +78,12 @@ class VoterKeyStore(private val store: SecretStore, private val scope: String) {
         if (existing != null) return existing
         val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }
         store.put(key(pollId), seed.toHex())
-        return VoterKey(Ed25519PrivateKeyParameters(seed, 0))
+        return VoterKey(seed)
     }
 
     /** This poll's key, only if this device already made one. */
     fun existing(pollId: String): VoterKey? =
-        store.get(key(pollId))?.hexToBytes()?.takeIf { it.size == 32 }?.let { VoterKey(Ed25519PrivateKeyParameters(it, 0)) }
+        store.get(key(pollId))?.hexToBytes()?.takeIf { it.size == 32 }?.let { VoterKey(it) }
 
     fun pollIds(): List<String> = store.keys().filter { it.startsWith("voter-key:$scope:") }.map { it.removePrefix("voter-key:$scope:") }
 

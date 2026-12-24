@@ -10,8 +10,6 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -25,7 +23,7 @@ class ReconciledReadTest {
         """{"contract_version": "shyvoting-v1", "app": {"id": "seda-haqq", "name": "Seda Haqq"}, "domains": {}, "api": {"base_url": "https://relay.test", "auth_scheme": "none"},
            "identity": {"provider": "didit", "attestation_service_base_url": "https://enclave.test"},
            "anon_layer": {"sdk_id": "shyware-web-v1", "black_box_required": true, "required_flows": []},
-           "signing": {"required": true, "backend": "local_ed25519"},
+           "signing": {"required": true, "backend": "local_ml_dsa_65"},
            "deployment": {"deployment_tier": "community", "default_posture": "recoverable", "submission_dispatch": "direct",
              "runtime_fallbacks": {"write_only_on_missing_play_integrity": false, "write_only_on_hostile_network": true, "write_only_on_untrusted_device_attestation": false}}}""")
 
@@ -65,12 +63,7 @@ class ReconciledReadTest {
         // The device proved the key: its signature over the read message verifies.
         val read = reads.single()
         val message = VoterClient.reconcileReadMessage("seda-haqq/voting/p1", "ee".repeat(32), read.getLong("timestamp"))
-        val ok = Ed25519Signer().run {
-            init(false, Ed25519PublicKeyParameters(read.getString("voter_pub_key").hexToBytes()!!, 0))
-            update(message, 0, message.size)
-            verifySignature(Base64.getDecoder().decode(read.getString("device_sig")))
-        }
-        assertTrue(ok)
+        assertTrue(mldsaVerifies(read.getString("voter_pub_key"), message, read.getString("device_sig")))
         // Nothing but the device credential is stored: no key that finds the ballot.
         assertEquals(setOf("device-secret:seda-haqq:u1"), store.keys())
     }

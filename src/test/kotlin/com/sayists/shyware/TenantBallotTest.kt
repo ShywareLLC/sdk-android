@@ -1,7 +1,5 @@
 package com.sayists.shyware
 
-import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
-import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,13 +11,9 @@ import java.util.Base64
 class TenantBallotTest {
     private val store = VoterKeyStore(MemorySecretStore(), "bigglom")
     private val beacon = TenantBallot.Beacon("AB".repeat(32), 9)
-    private val enrollment = ScopeAttestation("11".repeat(32), "cd".repeat(64), "bigglom/voting/o1-p", weight = 3)
+    private val enrollment = ScopeAttestation("11".repeat(32), "cd".repeat(3309), "bigglom/voting/o1-p", weight = 3)
 
-    private fun verify(pubHex: String, message: ByteArray, sigB64: String) = Ed25519Signer().run {
-        init(false, Ed25519PublicKeyParameters(pubHex.hexToBytes(), 0))
-        update(message, 0, message.size)
-        verifySignature(Base64.getDecoder().decode(sigB64))
-    }
+    private fun verify(pubHex: String, message: ByteArray, sigB64: String) = mldsaVerifies(pubHex, message, sigB64)
 
     @Test fun castCarriesWeightScopeAndDeviceSignature() {
         val key = store.keyFor("o1-p")
@@ -38,7 +32,7 @@ class TenantBallotTest {
         assertFalse(b.envelope.getJSONObject("data").has("weight"))
     }
 
-    @Test fun changeSignsTheUpdateAndCarriesRecoveryHalves() {
+    @Test fun changeSignsTheUpdateAndCarriesTheRecoveryAuthorization() {
         val key = store.keyFor("o1-p")
         val auth = JSONObject().put("payload", "x").put("identity_signature", "a").put("reconciliation_signature", "b")
         val b = TenantBallot.change("o1-p", key, enrollment, beacon, listOf("no"), "22".repeat(32), auth)
@@ -56,20 +50,18 @@ class TenantBallotTest {
         assertEquals(3, body.getInt("weight"))
     }
 
-    @Test fun hybridEnrollmentAddsBothPqHalves() {
+    @Test fun aSeedGivesTheSameKeyAsNodeWebAndCore() {
+        // sha256 of the raw public key for seed 07*32: Node 24 (OpenSSL 3.5), @noble/post-quantum and circl agree.
+        val key = VoterKey("07".repeat(32).hexToBytes()!!)
+        assertEquals("d3a1e51ecf491b79ca7691bd269271f8d8e8d94313a6abcc6c8ae8bc34b5f9aa",
+            MessageDigest.getInstance("SHA-256").digest(key.publicKeyHex.hexToBytes()!!).toHex())
+    }
+
+    @Test fun ballotsCarryOneMlDsaKeyAndSignature() {
         val key = store.keyFor("o1-p")
-        val plain = TenantBallot.cast("o1-p", key, enrollment, beacon, listOf("yes")).envelope.getJSONObject("data")
-        assertFalse(plain.has("voter_pub_key_pq"))
-        val d = TenantBallot.cast("o1-p", key, enrollment.copy(signaturePqBase64 = "cHE="), beacon, listOf("yes")).envelope.getJSONObject("data")
-        assertEquals(key.pq.publicKeyHex, d.getString("voter_pub_key_pq"))
-        assertEquals("cHE=", d.getString("idv_attestation_sig_pq"))
-        val msg = BallotSigMessage.cast(d.getString("submission_nonce"), "o1-p", listOf("yes"))
-        val ok = org.bouncycastle.crypto.signers.MLDSASigner().run {
-            init(false, org.bouncycastle.crypto.params.MLDSAPublicKeyParameters(org.bouncycastle.crypto.params.MLDSAParameters.ml_dsa_65, key.pq.publicKeyHex.hexToBytes()))
-            update(msg, 0, msg.size)
-            verifySignature(Base64.getDecoder().decode(d.getString("voter_sig_pq")))
-        }
-        assertTrue("the ML-DSA-65 key signs the same device message", ok)
-        assertTrue(verify(key.publicKeyHex, msg, d.getString("voter_sig")))
+        val d = TenantBallot.cast("o1-p", key, enrollment, beacon, listOf("yes")).envelope.getJSONObject("data")
+        assertEquals(3904, d.getString("voter_pub_key").length)
+        assertEquals(3309, Base64.getDecoder().decode(d.getString("voter_sig")).size)
+        assertFalse(d.keys().asSequence().any { it.endsWith("_pq") })
     }
 }

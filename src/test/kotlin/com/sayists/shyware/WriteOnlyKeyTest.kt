@@ -25,7 +25,7 @@ class WriteOnlyKeyTest {
     private fun manifest(persist: Boolean) = Json { ignoreUnknownKeys = true }.decodeFromString<ShyConfig>(
         """{"contract_version": "shyvoting-v1", "receipts": {"match_store": "canonical", "user_access": "gated_recovery", "double_vote_enforcement": "voter_registry_only", "local_key_persistence": $persist}, "app": {"id": "seda-haqq", "name": "Seda Haqq"}, "domains": {}, "api": {"base_url": "https://relay.test", "auth_scheme": "none"},
            "identity": {"provider": "didit"}, "anon_layer": {"sdk_id": "shyware-web-v1", "black_box_required": true, "required_flows": []},
-           "signing": {"required": true, "backend": "local_ed25519"},
+           "signing": {"required": true, "backend": "local_ml_dsa_65"},
            "deployment": {"deployment_tier": "community", "default_posture": "recoverable", "submission_dispatch": "direct",
              "runtime_fallbacks": {"write_only_on_missing_play_integrity": false, "write_only_on_hostile_network": true, "write_only_on_untrusted_device_attestation": false}}}""")
 

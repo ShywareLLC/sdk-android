@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.sayists.shyware"
-version = "0.4.10"
+version = "0.4.11"
 
 android {
     namespace = "com.sayists.shyware"
@@ -44,7 +44,7 @@ dependencies {
     implementation("com.google.android.play:integrity:1.7.0")
     implementation("androidx.security:security-crypto:1.1.0")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
-    // Ed25519 ballot keys and HPKE for Oblivious HTTP: native only from API 33.
+    // ML-DSA-65 ballot and device keys (FIPS 204), and HPKE for Oblivious HTTP.
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
     testImplementation("junit:junit:4.13.2")

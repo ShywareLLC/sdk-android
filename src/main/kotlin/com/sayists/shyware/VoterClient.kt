@@ -31,7 +31,7 @@ class RelayException(val status: Int, message: String) : Exception(message)
 
 /**
  * The Android voter, as the iOS SDK's VotingClient: this device builds and
- * signs every ballot itself with a per-poll Ed25519 key, the IDV enclave
+ * signs every ballot itself with a per-poll ML-DSA-65 key, the IDV enclave
  * attests only that public key, and the relay never sees a private
  * key. Each submission carries this device's presence verdict and a Play
  * Integrity token bound to the exact bytes sent; in a location-gated
@@ -206,21 +206,12 @@ class VoterClient(
         return status.getString("latest_block_hash").lowercase() to status.getString("latest_block_height").toLong()
     }
 
-    // signed: the device message both keys sign. With it, the key goes to
-    // the enclave hybrid, and when the enclave binds its ML-DSA-65 key the
-    // ballot carries voter_pub_key_pq, voter_sig_pq and idv_attestation_sig_pq.
-    private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject, signed: ByteArray? = null) {
+    private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject) {
         val client = enclave ?: return
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
-        val pq = signed?.let { key.pq }
-        val a = client.attestKey(userId, device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger, pq?.publicKeyHex)
+        val a = client.attestKey(userId, device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger)
         data.put("idv_attestation_sig", Base64.getEncoder().encodeToString(a.signature))
         data.put("identity_hash", a.identityHash)
-        if (pq != null && signed != null && a.signaturePqBase64 != null) {
-            data.put("voter_pub_key_pq", pq.publicKeyHex)
-            data.put("voter_sig_pq", Base64.getEncoder().encodeToString(pq.sign(signed)))
-            data.put("idv_attestation_sig_pq", a.signaturePqBase64)
-        }
     }
 
     /** Builds this device's signed cast for `pollId` (TxTypeBallotCast). */
@@ -233,7 +224,7 @@ class VoterClient(
             .put("beacon_block_hash", hash).put("beacon_block_height", height).put("timestamp", System.currentTimeMillis() / 1000)
             .put("voter_pub_key", key.publicKeyHex)
             .put("voter_sig", Base64.getEncoder().encodeToString(key.sign(BallotSigMessage.cast(nonce, pollId, listOf(choice)))))
-        attested(pollId, key, data, BallotSigMessage.cast(nonce, pollId, listOf(choice)))
+        attested(pollId, key, data)
         return JSONObject().put("type", 2).put("signature", "AQ==").put("data", data).toString() to deriveBallotId(hash, nonce)
     }
 
@@ -277,7 +268,7 @@ class VoterClient(
             .put("beacon_block_hash", hash).put("beacon_block_height", height).put("timestamp", System.currentTimeMillis() / 1000)
             .put("voter_pub_key", key.publicKeyHex)
             .put("voter_sig", Base64.getEncoder().encodeToString(key.sign(BallotSigMessage.update(nonce, pollId, choices))))
-        attested(pollId, key, body, BallotSigMessage.update(nonce, pollId, choices))
+        attested(pollId, key, body)
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
         submit("update", "/ballots/update", body)
     }

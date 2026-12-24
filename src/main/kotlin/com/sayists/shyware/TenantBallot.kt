@@ -46,9 +46,7 @@ object TenantBallot {
     private fun nonce() = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
     private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
 
-    // msg: the device message; both keys sign it. A hybrid enrollment
-    // (the enclave bound key.pq) adds voter_pub_key_pq, voter_sig_pq and
-    // idv_attestation_sig_pq.
+    // msg: the device message the poll key signs.
     private fun base(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, msg: ByteArray) = JSONObject().apply {
         val sig = key.sign(msg)
         put("scoping_id", pollId)
@@ -59,11 +57,6 @@ object TenantBallot {
         put("beacon_block_height", beacon.height)
         put("voter_sig", b64(sig))
         enrollment.weight?.let { put("weight", it) }
-        enrollment.signaturePqBase64?.let {
-            put("voter_pub_key_pq", key.pq.publicKeyHex)
-            put("voter_sig_pq", b64(key.pq.sign(msg)))
-            put("idv_attestation_sig_pq", it)
-        }
     }
 
     /** A new ballot (type 2). */
@@ -107,9 +100,7 @@ object TenantBallot {
             .put("scoping_id", pollId).put("identity_hash", d.getString("identity_hash")).put("old_submission_id", old)
             .put("voter_pub_key", key.publicKeyHex).put("new_submission_nonce", d.getString("new_submission_nonce")).put("new_choices", d.getJSONArray("new_choices")))
         val co = org.cosignRecovery(approval)
-        // The RA's ML-DSA-65 signature too, when its manifest names a partner.
-        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature"))
-            .apply { co.optString("reconciliation_signature_pq").ifEmpty { null }?.let { put("reconciliation_signature_pq", it) } })
+        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature")))
         org.submitBallot(draft.envelope)
         return draft
     }

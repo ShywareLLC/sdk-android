@@ -17,7 +17,7 @@ class CoverTrafficTest {
     @Test fun fixedEnvelopeUsesUtf8Bytes() {
         for (kind in listOf("dummy", "cast", "update")) {
             val bytes = CoverTrafficAdapter.encode(kind, Json.parseToJsonElement("{\"tx\":\"é\"}"))
-            assertEquals(32768, bytes.size)
+            assertEquals(65536, bytes.size)
             assertEquals(kind, Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject["kind"]!!.jsonPrimitive.content)
         }
     }
