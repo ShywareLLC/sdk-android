@@ -107,7 +107,9 @@ object TenantBallot {
             .put("scoping_id", pollId).put("identity_hash", d.getString("identity_hash")).put("old_submission_id", old)
             .put("voter_pub_key", key.publicKeyHex).put("new_submission_nonce", d.getString("new_submission_nonce")).put("new_choices", d.getJSONArray("new_choices")))
         val co = org.cosignRecovery(approval)
-        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature")))
+        // The RA's ML-DSA-65 half too, when its manifest names a partner.
+        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature"))
+            .apply { co.optString("reconciliation_signature_pq").ifEmpty { null }?.let { put("reconciliation_signature_pq", it) } })
         org.submitBallot(draft.envelope)
         return draft
     }
