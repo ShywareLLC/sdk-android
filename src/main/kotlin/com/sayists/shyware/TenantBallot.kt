@@ -124,12 +124,14 @@ object TenantBallot {
     /**
      * After an erase: changes the person's ballot with this poll's new key.
      * enrollment is the new key's (a fresh presentation with a grant).
+     * sealed: the ballot recommits under the new key, which then owns it;
+     * keep the result's [Ballot.sealed] with that key to [reveal] it.
      */
     suspend fun recoverAndChange(org: OrgClient, enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice,
-                                 pollId: String, key: VoterKey, enrollment: ScopeAttestation, choices: List<String>): Ballot {
+                                 pollId: String, key: VoterKey, enrollment: ScopeAttestation, choices: List<String>, sealed: Boolean = false): Ballot {
         val target = org.recoveryTarget(recoveryTargetRequest(tenant, pollId, key, enrollment))
         val old = target.getString("old_submission_id")
-        val draft = change(pollId, key, enrollment, org.beacon(), choices, old)
+        val draft = change(pollId, key, enrollment, org.beacon(), choices, old, sealed = sealed)
         val d = draft.envelope.getJSONObject("data")
         val approval = enclave.authorizeRecovery(ledger, tenant, device, JSONObject()
             .put("scoping_id", pollId).put("identity_hash", d.getString("identity_hash")).put("old_submission_id", old)
