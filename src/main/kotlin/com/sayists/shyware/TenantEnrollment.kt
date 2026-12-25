@@ -159,9 +159,15 @@ class DiditSessionClient(
 class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = OkHttpClient()) {
     private val base = gateBase.trimEnd('/')
 
-    /** Trades an approved Didit session, once, for this device's credential. `userId` is e.g. "bigglom:<uid>". */
-    suspend fun enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String): DiditDevice {
-        val out = post("/device-secret/enroll", mapOf("session_id" to sessionId, "user_id" to userId, "enrollment_secret" to enrollmentSecretHex))
+    /**
+     * Trades an approved Didit session, once, for this device's credential. `userId` is e.g. "bigglom:<uid>".
+     * `idToken`: the account's sign-in ID token, required when the tenant's manifest names a sign-in
+     * (auth.oidc); the enclave checks its subject is the account in `userId` (403 account_unproven).
+     */
+    suspend fun enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String, idToken: String? = null): DiditDevice {
+        val body = mutableMapOf("session_id" to sessionId, "user_id" to userId, "enrollment_secret" to enrollmentSecretHex)
+        if (!idToken.isNullOrEmpty()) body["id_token"] = idToken
+        val out = post("/device-secret/enroll", body)
         val device = DiditDevice(userId, out.optString("device_id"), out.optString("secret_hex"), out.optString("identity_key_hex"))
         if (device.deviceId.isEmpty() || device.secretHex.hexToBytes()?.size != 32 || device.identityKeyHex.hexToBytes()?.size != 32) {
             throw EnrollmentRefusal(200, null, "unexpected enrollment response")
