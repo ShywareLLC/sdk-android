@@ -67,6 +67,8 @@ class VoterKey internal constructor(private val seed: ByteArray) {
     internal companion object {
         /** A fresh key kept only in memory (write-only, the default). */
         fun random() = VoterKey(ByteArray(32).also { SecureRandom().nextBytes(it) })
+        /** The key a kept seed (seedHex) rebuilds. */
+        fun fromSeedHex(seedHex: String) = VoterKey(requireNotNull(seedHex.hexToBytes()) { "seed must be hex" })
     }
 
     private val privateKey = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, seed.copyOf())
