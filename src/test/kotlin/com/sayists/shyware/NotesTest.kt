@@ -86,4 +86,49 @@ class NotesTest {
         assertEquals(k.spendPubHex, store.existing("oneway")!!.spendPubHex)
         assertFalse(k.spendPubHex == store.keysFor("vaults").spendPubHex)
     }
+
+    // A committed note as the ledger keeps it: commitment, masked amount, KEM ciphertext; no amount.
+    private fun publishedCommitted(output: JSONObject, id: String) = JSONObject().put("submission_id", id)
+        .put("payload", JSONObject().put("commitment", output.getString("commitment")).put("amount_ct", output.getString("amount_ct")).put("kem_ct", output.getString("kem_ct")))
+        .put("owner_hash", output.getString("owner_hash"))
+
+    @Test fun committedVectorsMatchWeb() {
+        val k = Notes.amountKeys(ByteArray(32) { 7 })
+        assertEquals("24c54656130607a65485e8e80bacc660204853047fdeaae1bd0f86429d66a7b8", k.blind)
+        assertEquals("cc847a7b0c5bcbad", k.mask.toHex())
+        assertEquals("zIR6ewxby7M=", Notes.maskAmount(30, k.mask))
+        assertEquals(30L, Notes.unmaskAmount("zIR6ewxby7M=", k.mask))
+        assertEquals("5ba7bd98ecebdfcdf20a1fffdbf8406f7ebd9dd3d95f6f2395f1124128e8f926", Notes.amountCommitment("usdce", 30, k.blind))
+        val a = JSONObject().put("tenant", "oneway").put("kem_pub", "ab".repeat(1184)).put("spend_pub", "cd".repeat(1952)).put("holder", "aG9sZGVy").put("sig", "x")
+        val env = JSONObject().put("op", "pay").put("data", JSONObject().put("scoping_id", "usd").put("submission_nonce", "22".repeat(32))
+            .put("beacon_block_hash", "11".repeat(32)).put("inputs", JSONArray().put(JSONObject().put("note_id", "01".repeat(32))))
+            .put("outputs", JSONArray().put(JSONObject().put("amount", 5).put("kem_ct", "Y3Q=").put("owner_hash", "ee".repeat(32)).put("address", a)
+                .put("commitment", "aa".repeat(32)).put("amount_ct", "zIR6ewxby7M=")))
+            .put("burn", "0b".repeat(32)))
+        assertEquals("290d410d26537aef42538b12b90569b56cbc6dd8ce5b876c721b89cba300e922", Notes.message("oneway", env).toHex())
+    }
+
+    @Test fun aCommittedPayeeOpensItsNoteAndSpendsItWithTheOpening() {
+        val alice = ReceiveKeys.random(); val bob = ReceiveKeys.random()
+        val out = Notes.payTo(address(alice), 40, committedAsset = "usdce")
+        assertEquals(Notes.amountCommitment("usdce", 40, out.getString("blind")), out.getString("commitment"))
+        val records = JSONObject().put("period", JSONObject().put("period_id", "usdce"))
+            .put("submissions", JSONArray().put(publishedCommitted(out, "01".repeat(32))))
+        assertFalse(records.toString().contains("\"amount\""))
+        val mine = Notes.findMine(records, alice)
+        assertEquals(1, mine.size)
+        assertEquals(40L, mine[0].amount)
+        assertEquals(out.getString("blind"), mine[0].blind)
+        assertTrue(Notes.findMine(records, bob).isEmpty())
+        // A forged masked amount doesn't open, so it can't be spent.
+        val forged = JSONObject(records.toString()); forged.getJSONArray("submissions").getJSONObject(0).getJSONObject("payload").put("amount_ct", "AAAAAAAAAAE=")
+        assertTrue(Notes.findMine(forged, alice).isEmpty())
+
+        val (spend, outputs) = Notes.planPayment(mine.map { Notes.Spendable(it, alice, address(alice)) }, 25, address(bob), address(alice), committedAsset = "usdce")
+        assertEquals(listOf(25L, 15L), outputs.map { it.getLong("amount") })
+        assertTrue(outputs.all { it.has("commitment") && it.has("amount_ct") && it.has("blind") })
+        val input = Notes.buildPay("oneway", "usdce", beacon, spend, outputs).envelope.getJSONObject("data").getJSONArray("inputs").getJSONObject(0)
+        assertEquals(40L, input.getLong("amount"))
+        assertEquals(out.getString("blind"), input.getString("blind"))
+    }
 }
