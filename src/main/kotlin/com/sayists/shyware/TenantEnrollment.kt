@@ -131,6 +131,30 @@ internal suspend fun postJson(http: OkHttpClient, url: String, body: Map<String,
 internal fun refusal(status: Int, out: JSONObject, fallback: String) =
     EnrollmentRefusal(status, out.optString("code").ifEmpty { null }, out.optString("error").ifEmpty { fallback })
 
+/** A Didit session a consumer's server opened (the SDK's adapters/server/diditSession route). */
+data class DiditSession(val sessionId: String, val userId: String, val url: String)
+
+/**
+ * The client half of the SDK's server route `POST /api/identity/didit-session`
+ * {deviceCommitment, platform}: the signed-in person's one Didit verification,
+ * bound to [EnrollmentSecrets.commitment]. `serverBase` is the consumer's own
+ * server; `headers` carries its sign-in.
+ */
+class DiditSessionClient(
+    serverBase: String,
+    private val http: OkHttpClient = OkHttpClient(),
+    private val headers: suspend () -> Map<String, String> = { emptyMap() },
+) {
+    private val url = serverBase.trimEnd('/') + "/api/identity/didit-session"
+
+    suspend fun start(deviceCommitment: String, platform: String = "android"): DiditSession {
+        val (status, out) = postJson(http, url, mapOf("deviceCommitment" to deviceCommitment, "platform" to platform), headers())
+        if (status != 200 || out.optString("sessionId").isEmpty() || out.optString("url").isEmpty())
+            throw refusal(status, out, "Verification couldn't start. Try again.")
+        return DiditSession(out.getString("sessionId"), out.optString("userId"), out.getString("url"))
+    }
+}
+
 /** The enclave calls for tenant enrollment. `gateBase` is e.g. https://attest.thumbprint.us:8443 */
 class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = OkHttpClient()) {
     private val base = gateBase.trimEnd('/')
