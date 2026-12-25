@@ -21,6 +21,21 @@ object BallotSigMessage {
 
     fun update(nonce: String, pollId: String, choices: List<String>): ByteArray =
         "update:$nonce:$pollId:${encodeChoices(choices)}".toByteArray(Charsets.UTF_8)
+
+    /**
+     * A sealed poll's ballot commitment (core ballotrules.SealedCommitment):
+     * sha256("shyvoting-sealed-v1\0" + poll + "\0" + encoded choices + "\0" + salt), hex.
+     */
+    fun sealedCommitment(pollId: String, choices: List<String>, saltHex: String): String =
+        MessageDigest.getInstance("SHA-256").digest("shyvoting-sealed-v1\u0000$pollId\u0000${encodeChoices(choices)}\u0000$saltHex".toByteArray(Charsets.UTF_8)).toHex()
+
+    /** A sealed cast or change: the commitment stands for the choices. */
+    fun sealed(update: Boolean, nonce: String, pollId: String, commitment: String): ByteArray =
+        "${if (update) "update:" else ""}$nonce:$pollId:sealed:$commitment".toByteArray(Charsets.UTF_8)
+
+    /** Reveals a sealed ballot while its poll is paused. */
+    fun reveal(ballotId: String, pollId: String, choices: List<String>, saltHex: String): ByteArray =
+        "reveal:$ballotId:$pollId:${encodeChoices(choices)}:$saltHex".toByteArray(Charsets.UTF_8)
 }
 
 /** Where secrets rest on the device ([EncryptedSecretStore] in apps; [MemorySecretStore] in tests). */

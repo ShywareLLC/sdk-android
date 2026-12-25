@@ -41,7 +41,9 @@ object TenantBallot {
         MessageDigest.getInstance("SHA-256").digest((beaconHashHex.hexToBytes() ?: ByteArray(0)) + (nonceHex.hexToBytes() ?: ByteArray(0))).toHex()
 
     data class Beacon(val hash: String, val height: Long)
-    data class Ballot(val envelope: JSONObject, val submissionId: String)
+    /** What a sealed ballot must keep with its poll key to reveal it once the poll is paused. */
+    data class Sealed(val choices: List<String>, val salt: String, val commitment: String)
+    data class Ballot(val envelope: JSONObject, val submissionId: String, val sealed: Sealed? = null)
 
     private fun nonce() = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
     private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
@@ -59,23 +61,56 @@ object TenantBallot {
         enrollment.weight?.let { put("weight", it) }
     }
 
-    /** A new ballot (type 2). */
-    fun cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>): Ballot {
+    // A sealed poll's commitment and salt for these choices (none for a withdrawal).
+    private fun seal(pollId: String, choices: List<String>): Sealed? {
+        if (choices.isEmpty()) return null
+        val salt = nonce()
+        return Sealed(choices.toList(), salt, BallotSigMessage.sealedCommitment(pollId, choices, salt))
+    }
+
+    /**
+     * A new ballot (type 2). sealed: the poll is sealed; the envelope carries
+     * only the commitment, and the result's [Ballot.sealed] must be kept with
+     * the poll's key to [reveal] the ballot once the poll is paused.
+     */
+    fun cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>, sealed: Boolean = false): Ballot {
         require(choices.isNotEmpty()) { "choices are required" }
         val n = nonce()
-        val data = base(pollId, key, enrollment, beacon, BallotSigMessage.cast(n, pollId, choices))
-            .put("submission_nonce", n).put("choices", JSONArray(choices))
-        return Ballot(JSONObject().put("type", 2).put("data", data), submissionId(beacon.hash.lowercase(), n))
+        val s = if (sealed) seal(pollId, choices) else null
+        val msg = s?.let { BallotSigMessage.sealed(false, n, pollId, it.commitment) } ?: BallotSigMessage.cast(n, pollId, choices)
+        val data = base(pollId, key, enrollment, beacon, msg)
+            .put("submission_nonce", n).put("choices", JSONArray(if (sealed) emptyList() else choices))
+        s?.let { data.put("commitment", it.commitment) }
+        return Ballot(JSONObject().put("type", 2).put("data", data), submissionId(beacon.hash.lowercase(), n), s)
     }
 
     /** An update (type 6) of oldSubmissionId; empty choices withdraw. recoveryAuthorization: the enclave's identity approval and the RA's co-signature, after an erase. */
     fun change(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>, oldSubmissionId: String,
-               recoveryAuthorization: JSONObject? = null): Ballot {
+               recoveryAuthorization: JSONObject? = null, sealed: Boolean = false): Ballot {
         val n = nonce()
-        val data = base(pollId, key, enrollment, beacon, BallotSigMessage.update(n, pollId, choices))
-            .put("old_submission_id", oldSubmissionId).put("new_submission_nonce", n).put("new_choices", JSONArray(choices))
+        val s = if (sealed) seal(pollId, choices) else null
+        val msg = s?.let { BallotSigMessage.sealed(true, n, pollId, it.commitment) } ?: BallotSigMessage.update(n, pollId, if (sealed) emptyList() else choices)
+        val data = base(pollId, key, enrollment, beacon, msg)
+            .put("old_submission_id", oldSubmissionId).put("new_submission_nonce", n).put("new_choices", JSONArray(if (sealed) emptyList() else choices))
+        s?.let { data.put("commitment", it.commitment) }
         recoveryAuthorization?.let { data.put("recovery_authorization", it) }
-        return Ballot(JSONObject().put("type", 6).put("data", data), submissionId(beacon.hash.lowercase(), n))
+        return Ballot(JSONObject().put("type", 6).put("data", data), submissionId(beacon.hash.lowercase(), n), s)
+    }
+
+    /**
+     * Reveals a sealed ballot while its poll is paused (type 8), with the key,
+     * choices and salt the cast kept. The ballot keeps its id; the beacon and
+     * nonce only satisfy the queue's envelope shape.
+     */
+    fun reveal(pollId: String, key: VoterKey, beacon: Beacon, ballotId: String, sealed: Sealed): Ballot {
+        require(Regex("^[0-9a-f]{64}$").matches(ballotId) && Regex("^[0-9a-f]{64}$").matches(sealed.salt) && sealed.choices.isNotEmpty()) {
+            "a reveal needs the ballot id, its choices and its salt"
+        }
+        val sig = key.sign(BallotSigMessage.reveal(ballotId, pollId, sealed.choices, sealed.salt))
+        val data = JSONObject().put("scoping_id", pollId).put("old_submission_id", ballotId).put("choices", JSONArray(sealed.choices))
+            .put("salt", sealed.salt).put("voter_pub_key", key.publicKeyHex).put("voter_sig", b64(sig))
+            .put("submission_nonce", nonce()).put("beacon_block_hash", beacon.hash.lowercase()).put("beacon_block_height", beacon.height)
+        return Ballot(JSONObject().put("type", 8).put("data", data), ballotId)
     }
 
     /** The signed body for the server's POST <ledger>/recovery/target. */
