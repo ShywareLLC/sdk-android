@@ -60,6 +60,12 @@ class VoterClient(
      */
     tenant: String? = null,
     ledger: String? = null,
+    /**
+     * The account's OIDC ID token for device enrollment, required by the enclave when the
+     * tenant's manifest names a sign-in (auth.oidc), e.g. CognitoSignIn::idToken. Null:
+     * none is sent (Thumbprint's own ledger).
+     */
+    private val signInIdToken: (suspend () -> String?)? = null,
 ) {
     /** Explicit arguments win; otherwise the manifest says (ShyConfig.ledgerTenant). */
     private val tenant: String? = tenant ?: manifest.ledgerTenant()?.tenant
@@ -188,7 +194,7 @@ class VoterClient(
     suspend fun enroll(diditSessionId: String, enrollmentSecretHex: String) {
         if (device() != null) return
         val client = enclave ?: throw IllegalStateException("This deployment has no attestation service")
-        val enrolled = client.enrollDeviceSecret(diditSessionId, userId, enrollmentSecretHex)
+        val enrolled = client.enrollDeviceSecret(diditSessionId, userId, enrollmentSecretHex, signInIdToken?.invoke())
         secrets.put(deviceKey(), JSONObject(mapOf("device_id" to enrolled.deviceId, "secret_hex" to enrolled.secretHex, "identity_key_hex" to enrolled.identityKeyHex)).toString())
     }
 

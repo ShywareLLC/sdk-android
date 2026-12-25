@@ -41,8 +41,11 @@ class EnclaveClient(
     } else ohttpKeyConfigHex?.let { it.hexToBytes() ?: ByteArray(0) }
 
     /** POST /device-secret/enroll, right after Didit approves this device's verification. */
-    suspend fun enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String): EnrolledDevice {
-        val out = post("/device-secret/enroll", mapOf("session_id" to sessionId, "user_id" to userId, "enrollment_secret" to enrollmentSecretHex))
+    /** `idToken`: the account's sign-in ID token, for tenants whose manifest names auth.oidc. */
+    suspend fun enrollDeviceSecret(sessionId: String, userId: String, enrollmentSecretHex: String, idToken: String? = null): EnrolledDevice {
+        val body = mutableMapOf("session_id" to sessionId, "user_id" to userId, "enrollment_secret" to enrollmentSecretHex)
+        if (!idToken.isNullOrEmpty()) body["id_token"] = idToken
+        val out = post("/device-secret/enroll", body)
         val device = EnrolledDevice(out.getString("device_id"), out.getString("secret_hex"), out.getString("identity_key_hex"))
         require(device.secretHex.hexToBytes()?.size == 32 && device.identityKeyHex.hexToBytes()?.size == 32) { "Enclave returned a malformed credential" }
         return device

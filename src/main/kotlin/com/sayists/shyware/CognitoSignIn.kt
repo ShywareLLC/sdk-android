@@ -95,6 +95,15 @@ class CognitoSignIn(
         store.get(ACCESS)!!
     }
 
+    /**
+     * A current OIDC ID token (aud = this app client), refreshed with the access token. The
+     * enclave takes it, never the access token, as proof of the account at device enrollment.
+     */
+    suspend fun idToken(): String {
+        accessToken()
+        return store.get(ID) ?: throw SignInException("Sign in again.")
+    }
+
     /** The account's stable id (the token's `sub`), or null when signed out. */
     fun subject(): String? {
         val access = store.get(ACCESS) ?: return null
@@ -105,7 +114,7 @@ class CognitoSignIn(
     suspend fun authHeaders(): Map<String, String> = mapOf("Authorization" to "Bearer ${accessToken()}")
 
     fun signOut() {
-        listOf(ACCESS, REFRESH, EXPIRES, STATE, VERIFIER).forEach(store::remove)
+        listOf(ACCESS, ID, REFRESH, EXPIRES, STATE, VERIFIER).forEach(store::remove)
         _isSignedIn.value = false
     }
 
@@ -116,6 +125,7 @@ class CognitoSignIn(
         if (status != 200) throw SignInException("Sign-in failed (${json.optString("error").ifEmpty { "HTTP $status" }}).")
         val access = json.optString("access_token").ifEmpty { throw SignInException("Sign-in failed (no token).") }
         store.put(ACCESS, access)
+        json.optString("id_token").takeIf { it.isNotEmpty() }?.let { store.put(ID, it) }
         json.optString("refresh_token").takeIf { it.isNotEmpty() }?.let { store.put(REFRESH, it) }
         store.put(EXPIRES, (now() + json.optLong("expires_in", 3600) * 1000).toString())
         _isSignedIn.value = true
@@ -133,6 +143,7 @@ class CognitoSignIn(
     private companion object {
         // Big Glom's original key names, so an existing sign-in survives the move to the SDK.
         const val ACCESS = "cognito.access"
+        const val ID = "cognito.id"
         const val REFRESH = "cognito.refresh"
         const val EXPIRES = "cognito.expires"
         const val STATE = "cognito.state"
