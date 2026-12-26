@@ -62,7 +62,7 @@ class VoterClient(
     ledger: String? = null,
     /**
      * The account's OIDC ID token for device enrollment, required by the enclave when the
-     * tenant's manifest names a sign-in (auth.oidc), e.g. CognitoSignIn::idToken. Null:
+     * tenant's manifest names a sign-in (auth.oidc), e.g. the app's own sign-in idToken(). Null:
      * none is sent (Thumbprint's own ledger).
      */
     private val signInIdToken: (suspend () -> String?)? = null,
