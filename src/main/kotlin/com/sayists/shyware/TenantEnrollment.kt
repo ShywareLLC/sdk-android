@@ -200,10 +200,37 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
      * 5 minutes, for a tenant server to check (adapters/server/entryOwner).
      */
     suspend fun entryOwner(device: DiditDevice, devicePubHex: String, scope: String, ledger: String, submissionIds: List<String>): List<EntryOwnership> {
-        if (submissionIds.isEmpty() || submissionIds.size > 256 || submissionIds.any { !Regex("^[0-9a-f]{64}$").matches(it) })
+        checkIds(submissionIds)
+        return owned(TenantEnrollment.deviceProof(device, devicePubHex, scope) + mapOf("voter_pub_key" to devicePubHex), scope, ledger, submissionIds)
+    }
+
+    /** The same, on sign-in tenants (identity.provider none, auth.oidc: store-family configs): proven with the account's ID token. */
+    suspend fun entryOwner(idToken: String, scope: String, ledger: String, submissionIds: List<String>): List<EntryOwnership> {
+        checkIds(submissionIds)
+        return owned(mapOf("id_token" to idToken), scope, ledger, submissionIds)
+    }
+
+    /**
+     * Enrolls one device key for one scope from the signed-in account (POST /enroll/oidc), on sign-in tenants.
+     * messageNonce: a chat message's or cam stream's own public id, required for chat and cam scopes, refused otherwise.
+     */
+    suspend fun enrollWithAccount(idToken: String, devicePubHex: String, scope: String, ledger: String, messageNonce: String? = null): ScopeAttestation {
+        val body = mapOf("ledger" to ledger, "scope" to scope, "device_pub_key" to devicePubHex, "id_token" to idToken) +
+            (messageNonce?.let { mapOf("message_nonce" to it) } ?: emptyMap())
+        val (status, out) = postJson(http, base + "/enroll/oidc", body)
+        if (status !in 200..299) throw refusal(status, out, "enrollment refused")
+        val hash = out.optString("identity_hash"); val sig = out.optString("idv_attestation_sig")
+        if (!hash.matches(Regex("^[0-9a-f]{64}$")) || sig.isEmpty()) throw EnrollmentRefusal(200, null, "unexpected enrollment response")
+        return ScopeAttestation(hash, sig, null, if (out.has("weight")) out.optInt("weight") else null)
+    }
+
+    private fun checkIds(ids: List<String>) {
+        if (ids.isEmpty() || ids.size > 256 || ids.any { !Regex("^[0-9a-f]{64}$").matches(it) })
             throw EnrollmentRefusal(0, null, "submission ids must be 32 bytes of hex (at most 256)")
-        val body: Map<String, Any> = TenantEnrollment.deviceProof(device, devicePubHex, scope) +
-            mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex, "submission_ids" to JSONArray(submissionIds))
+    }
+
+    private suspend fun owned(proof: Map<String, Any>, scope: String, ledger: String, submissionIds: List<String>): List<EntryOwnership> {
+        val body: Map<String, Any> = proof + mapOf("ledger" to ledger, "scope" to scope, "submission_ids" to JSONArray(submissionIds))
         val (status, out) = postJson(http, base + "/entry/owner", body)
         if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
         val arr = out.optJSONArray("owned") ?: JSONArray()

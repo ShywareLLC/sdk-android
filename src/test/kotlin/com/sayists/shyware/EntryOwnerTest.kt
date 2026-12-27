@@ -41,6 +41,14 @@ class EntryOwnerTest {
     }
 
     @Test
+    fun signInOwnershipSendsOnlyTheIdToken() = runTest {
+        val owned = TenantEnrollmentClient("https://gate.test", http).entryOwner("a.b.c", "mux-com/cam/originals", "community", listOf(id))
+        assertEquals(listOf(id), owned.map { it.submissionId })
+        assertEquals("a.b.c", sent!!.getString("id_token"))
+        assertTrue(!sent!!.has("mac") && !sent!!.has("voter_pub_key"))
+    }
+
+    @Test
     fun refusesBadIdsBeforeAsking() = runTest {
         try {
             TenantEnrollmentClient("https://gate.test", http).entryOwner(device, "00", "s", "community", listOf("nothex"))

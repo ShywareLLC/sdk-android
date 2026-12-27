@@ -194,16 +194,8 @@ class Messenger(
     private suspend fun beacon(): TenantBallot.Beacon =
         call("GET", "$root/ledger/beacon", auth = false).let { TenantBallot.Beacon(it.getString("hash"), it.optString("height").toLong()) }
 
-    private suspend fun enroll(id: String, key: VoterKey, nonce: String): ScopeAttestation {
-        val (status, out) = postJson(http, "$gate/enroll/oidc", mapOf(
-            "ledger" to ledger, "scope" to MessengerCrypto.scope(tenant, id), "device_pub_key" to key.publicKeyHex,
-            "id_token" to idToken(), "message_nonce" to nonce))
-        if (status !in 200..299) throw refusal(status, out, "enrollment refused")
-        val hash = out.optString("identity_hash")
-        val sig = out.optString("idv_attestation_sig")
-        require(hash.matches(Regex("^[0-9a-f]{64}$")) && sig.isNotEmpty()) { "unexpected enrollment response" }
-        return ScopeAttestation(hash, sig, null)
-    }
+    private suspend fun enroll(id: String, key: VoterKey, nonce: String): ScopeAttestation =
+        TenantEnrollmentClient(gate, http).enrollWithAccount(idToken(), key.publicKeyHex, MessengerCrypto.scope(tenant, id), ledger, nonce)
 
     data class Sent(val submissionId: String, val at: String, val kept: KeptMessage? = null)
 
