@@ -251,6 +251,14 @@ class CamClient(
         return (0 until arr.length()).map { ShycamCrypto.Record.from(arr.getJSONObject(it)) }
     }
 
+    /** Every stream registered in a channel (the public List 1 ids), for a new device to ask the enclave which are its own (TenantEnrollmentClient.entryOwner). */
+    suspend fun streamIds(channelId: String): List<String> {
+        val o = JSONObject(call("/records/${enc(channelId)}"))
+        val records = o.optString("records").takeIf { it.startsWith("{") }?.let(::JSONObject) ?: o.optJSONObject("records") ?: JSONObject()
+        val subs = records.optJSONArray("submissions") ?: JSONArray()
+        return (0 until subs.length()).mapNotNull { subs.getJSONObject(it).optString("submission_id").ifEmpty { null } }
+    }
+
     /** Registers a new stream in a creator channel: this device's cam key for it, enrolled for the stream's own id, queued for the gate. */
     suspend fun register(channelId: String, kind: String = "live"): Registered {
         require(ShycamCrypto.channelPattern.matches(channelId) && kind in ShycamCrypto.KINDS) { "a channel id and a kind are required" }

@@ -7,6 +7,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -131,6 +132,12 @@ internal suspend fun postJson(http: OkHttpClient, url: String, body: Map<String,
 internal fun refusal(status: Int, out: JSONObject, fallback: String) =
     EnrollmentRefusal(status, out.optString("code").ifEmpty { null }, out.optString("error").ifEmpty { fallback })
 
+/** One entry the enclave says is the holder's: its statement and signature, as a tenant server takes them. */
+data class EntryOwnership(val submissionId: String, val statement: String, val signature: String) {
+    /** {submission_id, statement, signature}, the JSON a tenant server's media or listing route takes. */
+    fun toJson(): JSONObject = JSONObject().put("submission_id", submissionId).put("statement", statement).put("signature", signature)
+}
+
 /** A Didit session a consumer's server opened (the SDK's adapters/server/diditSession route). */
 data class DiditSession(val sessionId: String, val userId: String, val url: String)
 
@@ -184,6 +191,27 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
         val body = proof - "identity_key" + mapOf("voter_pub_key" to devicePubHex, "poll_id" to scope, "identity_key" to proof.getValue("identity_key")) +
             (ledger?.let { mapOf("ledger" to it) } ?: emptyMap()) + (streamNonce?.let { mapOf("stream_nonce" to it) } ?: emptyMap())
         return attestation(post("/attest", body))
+    }
+
+    /**
+     * The enclave's statement, per entry, that it is this Didit holder's (POST /entry/owner), for entries
+     * enrolled over their own id (cam streams, chat messages): a new phone finds its own with a fresh scan
+     * and nothing stored. Up to 256 ids; entries not theirs are left out. Each statement is signed for
+     * 5 minutes, for a tenant server to check (adapters/server/entryOwner).
+     */
+    suspend fun entryOwner(device: DiditDevice, devicePubHex: String, scope: String, ledger: String, submissionIds: List<String>): List<EntryOwnership> {
+        if (submissionIds.isEmpty() || submissionIds.size > 256 || submissionIds.any { !Regex("^[0-9a-f]{64}$").matches(it) })
+            throw EnrollmentRefusal(0, null, "submission ids must be 32 bytes of hex (at most 256)")
+        val body: Map<String, Any> = TenantEnrollment.deviceProof(device, devicePubHex, scope) +
+            mapOf("ledger" to ledger, "scope" to scope, "voter_pub_key" to devicePubHex, "submission_ids" to JSONArray(submissionIds))
+        val (status, out) = postJson(http, base + "/entry/owner", body)
+        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
+        val arr = out.optJSONArray("owned") ?: JSONArray()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.getJSONObject(i)
+            val id = o.optString("submission_id"); val st = o.optString("statement"); val sig = o.optString("signature")
+            if (id.isEmpty() || st.isEmpty() || sig.isEmpty()) null else EntryOwnership(id, st, sig)
+        }
     }
 
     /** Asks the enclave for a proof request for one scope (identus tenants): presentation id and the holder's out-of-band request. */
