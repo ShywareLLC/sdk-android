@@ -175,11 +175,14 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
         return device
     }
 
-    /** The enclave's statement for one device key and scope (Didit tenants, and the recovery scope on identus tenants). */
-    suspend fun attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?): ScopeAttestation {
+    /**
+     * The enclave's statement for one device key and scope (Didit tenants, and the recovery scope on identus tenants).
+     * streamNonce: required for a cam scope (one enrollment per stream, so a creator's streams aren't linkable), refused otherwise.
+     */
+    suspend fun attestScope(device: DiditDevice, devicePubHex: String, scope: String, ledger: String?, streamNonce: String? = null): ScopeAttestation {
         val proof = TenantEnrollment.deviceProof(device, devicePubHex, scope)
         val body = proof - "identity_key" + mapOf("voter_pub_key" to devicePubHex, "poll_id" to scope, "identity_key" to proof.getValue("identity_key")) +
-            (ledger?.let { mapOf("ledger" to it) } ?: emptyMap())
+            (ledger?.let { mapOf("ledger" to it) } ?: emptyMap()) + (streamNonce?.let { mapOf("stream_nonce" to it) } ?: emptyMap())
         return attestation(post("/attest", body))
     }
 
