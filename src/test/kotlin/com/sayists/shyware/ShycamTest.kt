@@ -68,6 +68,16 @@ class ShycamTest {
         assertTrue(runCatching { upload.next(listOf(segs[0]), 0, 1) }.isFailure)
     }
 
+    @Test fun anUploadSignedAtRegistrationIsTheRecordTheLedgerHeadWouldGive() {
+        val key = VoterKey.random()
+        val segs = (0 until 3).map { h32("p$it") }
+        val early = ShycamCrypto.RecordSigner("chain-x", "pass", "originals", h32("s"), key, kind = "upload").next(segs, 5, 5, final = true)
+        val later = ShycamCrypto.RecordSigner("chain-x", "pass", "originals", h32("s"), key, kind = "upload", head = ShycamCrypto.Head(0, "", 0, 0, false, "upload")).next(segs, 5, 5, final = true)
+        assertEquals(later.dataJson, early.dataJson)
+        assertEquals(later.hash, early.hash)
+        assertTrue(early.txJson.startsWith("{\"type\":3,") && early.txJson.endsWith(early.dataJson + "}"))
+    }
+
     @Test fun registrationBindsTheStreamKey() {
         val key = VoterKey.random()
         val env = ShycamCrypto.registration("pass", "live", key, ScopeAttestation(h32("id"), "ab", null), TenantBallot.Beacon(h32("block"), 7), "live",

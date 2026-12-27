@@ -282,5 +282,12 @@ class CamClient(
 
     /** Sends one signed record to the chain, its data byte for byte as signed. */
     suspend fun append(record: ShycamCrypto.Signed) { call("/append", record.txJson) }
+
+    /**
+     * Sends a record signed earlier (its [ShycamCrypto.Signed.txJson], kept in place of the key): an
+     * upload's one final record can be signed at registration and appended whenever the gate has
+     * published the stream, from a later app launch.
+     */
+    suspend fun append(txJson: String) { call("/append", txJson) }
 }
 
