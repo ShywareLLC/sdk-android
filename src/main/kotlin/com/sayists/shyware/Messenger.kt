@@ -75,11 +75,12 @@ object MessengerCrypto {
 
     /** One two-list write: op "submit" (with payloadJson) or "withdraw" (with oldSubmissionId). */
     fun envelope(op: String, tenant: String, conversationId: String, key: VoterKey, enrollment: ScopeAttestation,
-                 beacon: TenantBallot.Beacon, payloadJson: String? = null, oldSubmissionId: String? = null): Envelope {
+                 beacon: TenantBallot.Beacon, payloadJson: String? = null, oldSubmissionId: String? = null,
+                 nonceHex: String = ByteArray(32).also { rng.nextBytes(it) }.toHex()): Envelope {
         require(op == "submit" || op == "withdraw") { "op must be submit or withdraw" }
         require(op == "submit" == (payloadJson != null)) { "submit carries a payload, withdraw none" }
         require(op == "submit" || oldSubmissionId?.matches(Regex("^[0-9a-f]{64}$")) == true) { "withdraw needs oldSubmissionId" }
-        val nonce = ByteArray(32).also { rng.nextBytes(it) }.toHex()
+        val nonce = nonceHex
         val beaconHash = beacon.hash.lowercase()
         val sig = key.sign(deviceMessage(op, nonce, scope(tenant, conversationId), payloadJson).toByteArray())
         val data = JSONObject()
@@ -212,12 +213,15 @@ class Messenger(
         require(text.isNotBlank() && text.toByteArray().size <= 16 * 1024) { "A message is 1 to 16 KiB of text" }
         val convKey = keyOf(conversationId)
         val device = VoterKey.random()
+        // The message is enrolled for its own public id, so the same sign-in
+        // recomputes its identity on any device (POST /entry/owner).
+        val b = beacon()
         val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
-        val enrollment = enroll(conversationId, device, nonce)
+        val enrollment = enroll(conversationId, device, TenantBallot.submissionId(b.hash.lowercase(), nonce))
         val at = Instant.now().toString()
         val scope = MessengerCrypto.scope(tenant, conversationId)
         val payload = MessengerCrypto.seal(convKey, scope, JSONObject().put("text", text).put("from", from.take(80)).put("at", at))
-        val env = MessengerCrypto.envelope("submit", tenant, conversationId, device, enrollment, beacon(), payloadJson = payload.toString())
+        val env = MessengerCrypto.envelope("submit", tenant, conversationId, device, enrollment, b, payloadJson = payload.toString(), nonceHex = nonce)
         call("POST", "$root/ledger/submit", env.envelope, auth = false)
         return Sent(env.submissionId, at, if (keep) KeptMessage(env.submissionId, device.seedHex(), enrollment) else null)
     }

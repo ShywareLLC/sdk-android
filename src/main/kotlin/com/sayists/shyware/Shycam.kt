@@ -209,26 +209,26 @@ class CamException(val status: Int, message: String) : Exception(message)
  * A creator channel's device side, through the consumer's server (twoListRoutes
  * core "cam" at apiBase, e.g. https://pass.contact/api/cam). enroll(scope,
  * devicePubHex, streamNonce) returns the enclave's enrollment for one stream:
- * TenantEnrollment.attestScope(..., streamNonce = ...) on Didit tenants.
- * streamKey(channelId, streamNonce) returns the stream key's seed (hex),
- * re-derived by the enclave from the sign-in ([EnclaveStreamKeys]): no key is
- * made or kept on the device. Keep only the stream's nonce until its records
- * are written.
+ * TenantEnrollment.attestScope(..., streamNonce = ...) on Didit tenants, where
+ * streamNonce is the stream's own public id. keys: this account's cam keys
+ * ([ScopeKeys] core "cam"), one per stream, scope "<channel>/<streamId>":
+ * write-only by default, kept with the read cache, as every core's.
+ * Ownership never needs the key: a fresh Didit scan or sign-in proves it
+ * (POST /entry/owner).
  */
 class CamClient(
     private val tenant: String,
     private val chainId: String,
     apiBase: String,
     private val enroll: suspend (scope: String, devicePubHex: String, streamNonce: String) -> ScopeAttestation,
-    private val streamKey: suspend (channelId: String, streamNonce: String) -> String,
+    private val keys: ScopeKeys,
     private val http: OkHttpClient = OkHttpClient(),
 ) {
     private val root = apiBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
 
-    /** A registered stream: keep streamNonce until its records are written (the key is re-derived from it). */
-    data class Registered(val streamId: String, val streamNonce: String, val kind: String)
-
+    /** A registered stream: nothing to keep but its id. */
+    data class Registered(val streamId: String, val kind: String)
     private suspend fun call(path: String, body: String? = null): String = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(root + path).apply { if (body != null) post(body.toRequestBody(jsonType)) }.build()
         http.newCall(req).execute().use { res ->
@@ -251,64 +251,28 @@ class CamClient(
         return (0 until arr.length()).map { ShycamCrypto.Record.from(arr.getJSONObject(it)) }
     }
 
-    /** Registers a new stream in a creator channel: its key re-derived by the enclave for this stream alone, enrolled, queued for the gate. */
+    /** Registers a new stream in a creator channel: this device's cam key for it, enrolled for the stream's own id, queued for the gate. */
     suspend fun register(channelId: String, kind: String = "live"): Registered {
         require(ShycamCrypto.channelPattern.matches(channelId) && kind in ShycamCrypto.KINDS) { "a channel id and a kind are required" }
-        val streamNonce = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
-        val key = VoterKey.fromSeedHex(streamKey(channelId, streamNonce))
-        val enrollment = enroll("$tenant/cam/$channelId", key.publicKeyHex, streamNonce)
         val b = JSONObject(call("/beacon"))
-        val env = ShycamCrypto.registration(tenant, channelId, key, enrollment, TenantBallot.Beacon(b.getString("hash"), b.optLong("height")), kind)
+        val beacon = TenantBallot.Beacon(b.getString("hash"), b.optLong("height"))
+        val nonce = ByteArray(32).also { SecureRandom().nextBytes(it) }.toHex()
+        val streamId = TenantBallot.submissionId(beacon.hash.lowercase(), nonce)
+        val key = keys.keyFor("$channelId/$streamId")
+        val enrollment = enroll("$tenant/cam/$channelId", key.publicKeyHex, streamId)
+        val env = ShycamCrypto.registration(tenant, channelId, key, enrollment, beacon, kind, nonce)
         call("/submit", env.envelope.toString())
-        return Registered(env.submissionId, streamNonce, kind)
+        return Registered(env.submissionId, kind)
     }
 
-    /** A record signer for a registered stream, its key re-derived from the nonce, resuming from the ledger's head if it has one. */
-    suspend fun writer(channelId: String, streamId: String, streamNonce: String, kind: String = "live"): ShycamCrypto.RecordSigner {
+    /** A record signer for a registered stream, with this device's key for it, resuming from the ledger's head if it has one. */
+    suspend fun writer(channelId: String, streamId: String, kind: String = "live"): ShycamCrypto.RecordSigner {
         val head = runCatching { stream(channelId, streamId) }.getOrNull()
-        return ShycamCrypto.RecordSigner(chainId, tenant, channelId, streamId, VoterKey.fromSeedHex(streamKey(channelId, streamNonce)), "creator", head?.kind ?: kind, head)
+        val key = keys.existing("$channelId/$streamId") ?: throw IllegalStateException("this device holds no key for that stream")
+        return ShycamCrypto.RecordSigner(chainId, tenant, channelId, streamId, key, "creator", head?.kind ?: kind, head)
     }
 
     /** Sends one signed record to the chain, its data byte for byte as signed. */
     suspend fun append(record: ShycamCrypto.Signed) { call("/append", record.txJson) }
 }
 
-/**
- * A creator stream's key seed, re-derived by the enclave from the sign-in
- * (POST /cam/stream-key), sealed with Oblivious HTTP so the edge sees neither
- * the ID token nor the key. Pass [key] as [CamClient]'s streamKey.
- * ohttpConfigsHex: the enclave's pinned key configurations (shyconfig
- * identity.attestation_service_ohttp_key_configs_hex).
- */
-class EnclaveStreamKeys(
-    private val tenant: String,
-    private val ledger: String,
-    gateBase: String,
-    ohttpConfigsHex: List<String>,
-    private val idToken: suspend () -> String,
-    private val http: OkHttpClient = OkHttpClient(),
-) {
-    private val base = gateBase.trimEnd('/')
-    private val config: ByteArray = ObliviousHttp.preferredConfig(ohttpConfigsHex.mapNotNull { it.hexToBytes() })
-        ?: throw IllegalArgumentException("the enclave's pinned key configurations are required")
-
-    suspend fun key(channelId: String, streamNonce: String): String {
-        val body = JSONObject().put("ledger", ledger).put("tenant", tenant).put("channel_id", channelId)
-            .put("stream_nonce", streamNonce).put("id_token", idToken()).toString().toByteArray()
-        return withContext(Dispatchers.IO) {
-            val target = java.net.URL("$base/cam/stream-key")
-            val authority = if (target.port == -1) target.host else "${target.host}:${target.port}"
-            val sealed = ObliviousHttp.seal(BinaryHttp.request("POST", authority, target.path, listOf("content-type" to "application/json"), body), config)
-            val outer = Request.Builder().url("$base/ohttp").post(sealed.body.toRequestBody("message/ohttp-req".toMediaType())).build()
-            val relayed = http.newCall(outer).execute().use { res ->
-                if (res.code != 200) throw CamException(res.code, "the OHTTP gateway refused the request")
-                res.body?.bytes() ?: ByteArray(0)
-            }
-            val inner = BinaryHttp.response(sealed.open(relayed))
-            val o = runCatching { JSONObject(String(inner.body)) }.getOrNull()
-            val seed = o?.optString("seed").orEmpty()
-            if (inner.status != 200 || seed.length != 64) throw CamException(inner.status, o?.optString("error")?.ifEmpty { null } ?: "HTTP ${inner.status}")
-            seed
-        }
-    }
-}
