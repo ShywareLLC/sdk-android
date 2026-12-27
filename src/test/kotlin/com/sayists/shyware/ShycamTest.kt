@@ -80,4 +80,9 @@ class ShycamTest {
         assertTrue(verify(key.publicKeyHex, Base64.getDecoder().decode(data.getString("device_sig")),
             MessengerCrypto.deviceMessage("submit", h32("nonce"), "pass/cam/live", data.getString("payload_json")).toByteArray()))
     }
+
+    @Test fun enclaveStreamKeysNeedThePinnedConfigs() {
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { EnclaveStreamKeys("pass", "community", "https://gate.example", emptyList(), { "t" }) }
+        EnclaveStreamKeys("pass", "community", "https://gate.example/", listOf("010020b536490881a857c7ddc4c1bf41638a9915e11b6c3ac70860b765211f36a0d119000400010001"), { "t" })
+    }
 }
