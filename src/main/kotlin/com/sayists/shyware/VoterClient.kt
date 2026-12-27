@@ -70,55 +70,32 @@ class VoterClient(
     /** Explicit arguments win; otherwise the manifest says (ShyConfig.ledgerTenant). */
     private val tenant: String? = tenant ?: manifest.ledgerTenant()?.tenant
     private val ledger: String? = ledger ?: manifest.ledgerTenant()?.ledger
-    private val keys = VoterKeyStore(store, userId)
     /**
-     * Write-only is the default: each poll's key lives in memory for this
-     * session and is never written to the device, so a seized phone holds
-     * nothing that finds a ballot on the public ledger. Keeping keys is the
-     * read cache ([readCache], [setReadCache]). A key already on the device
-     * (an earlier cast) is still used, so a retry is the same voter.
+     * This account's poll keys: the shared [ScopeKeys] (core "voting"), write-only
+     * by default, kept with the read cache on ([readCache], [setReadCache]).
      */
-    private val readCacheFlag = "read-cache:$userId"
-    private val sessionKeys = ConcurrentHashMap<String, VoterKey>()
-    private val writeOnlyPolls: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val keys = ScopeKeys(store, userId, "voting") { manifest.receipts?.localKeyPersistence == true }
 
     /**
-     * The persistent read cache: whether this device keeps its poll keys, so
-     * the app can show and change votes without the reconciling authority.
-     * The person's choice, stored on the device; without one, the manifest's
-     * receipts.local_key_persistence (default off). The panic wipe
-     * ([ShywareWipe.erase]) removes the choice with everything else.
+     * The persistent read cache: whether this device keeps its keys (every
+     * core of this account), so the app can show and change votes without the
+     * reconciling authority. The person's choice, stored on the device;
+     * without one, the manifest's receipts.local_key_persistence (default
+     * off). The panic wipe ([ShywareWipe.erase]) removes the choice with
+     * everything else.
      */
-    val readCache: Boolean
-        get() = when (secrets.get(readCacheFlag)) {
-            "on" -> true
-            "off" -> false
-            else -> manifest.receipts?.localKeyPersistence == true
-        }
+    val readCache: Boolean get() = keys.readCache
 
     /**
-     * Turns the read cache on or off. On: this session's keys (except for
-     * polls the relay made write-only) and every later key are kept on the
-     * device. Off is the wipe: every poll key this device holds, stored or in
-     * memory, is erased, and the device is write-only again. A vote cast
-     * before stays on the ledger; finding it again goes through the
-     * reconciled read ([findMyBallot]) after a fresh enclave attestation.
+     * Turns the read cache on or off ([ScopeKeys.setReadCache]). Off is the
+     * wipe; a vote cast before stays on the ledger, and finding it again goes
+     * through the reconciled read ([findMyBallot]) after a fresh enclave
+     * attestation.
      */
-    fun setReadCache(enabled: Boolean) {
-        if (enabled) {
-            secrets.put(readCacheFlag, "on")
-            sessionKeys.forEach { (pollId, key) -> if (pollId !in writeOnlyPolls) keys.store(pollId, key) }
-        } else {
-            secrets.put(readCacheFlag, "off")
-            keys.pollIds().forEach { keys.forget(it) }
-            sessionKeys.clear()
-        }
-    }
+    fun setReadCache(enabled: Boolean) = keys.setReadCache(enabled)
 
-    private fun keyFor(pollId: String): VoterKey =
-        if (readCache && pollId !in writeOnlyPolls) keys.keyFor(pollId)
-        else keys.existing(pollId) ?: sessionKeys.getOrPut(pollId) { VoterKey.random() }
-    private fun existingKey(pollId: String): VoterKey? = keys.existing(pollId) ?: sessionKeys[pollId]
+    private fun keyFor(pollId: String): VoterKey = keys.keyFor(pollId)
+    private fun existingKey(pollId: String): VoterKey? = keys.existing(pollId)
     private val secrets = store
     private val relay = (manifest.api.submitBaseUrl ?: manifest.api.baseUrl).trimEnd('/')
     private val enclave = manifest.identity.attestationServiceBaseUrl?.let {
@@ -240,7 +217,7 @@ class VoterClient(
      * certified), in which case nothing can show it back later.
      */
     suspend fun cast(pollId: String, choice: String): Boolean {
-        val hadKey = keys.existing(pollId) != null
+        val hadKey = keys.isStored(pollId)
         val (tx, _) = buildCast(pollId, choice)
         val body = JSONObject().put("tx", tx)
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
@@ -252,10 +229,7 @@ class VoterClient(
         // so a retry is still the same voter. Changing it later goes through
         // recovery (the enclave and the reconciling authority), from a phone
         // that passes the posture checks.
-        if (writeOnly) {
-            writeOnlyPolls.add(pollId)
-            if (!hadKey) keys.forget(pollId)
-        }
+        if (writeOnly) keys.markWriteOnly(pollId, keepExisting = hadKey)
         return writeOnly
     }
 
@@ -289,7 +263,7 @@ class VoterClient(
      * cast, or when this person has no live ballot in the poll.
      */
     suspend fun findMyBallot(pollId: String): LedgerBallot? {
-        if (pollId in writeOnlyPolls) return null
+        if (keys.isWriteOnly(pollId)) return null
         existingKey(pollId)?.let { key -> ownBallot(votes(pollId), key.publicKeyHex, pollId)?.let { return it } }
         val id = reconciledRead(pollId) ?: return null
         return votes(pollId).firstOrNull { it.ballotId == id && !it.superseded }
