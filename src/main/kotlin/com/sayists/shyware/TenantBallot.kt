@@ -135,9 +135,12 @@ object TenantBallot {
         val d = draft.envelope.getJSONObject("data")
         val approval = enclave.authorizeRecovery(ledger, tenant, device, JSONObject()
             .put("scoping_id", pollId).put("identity_hash", d.getString("identity_hash")).put("old_submission_id", old)
-            .put("voter_pub_key", key.publicKeyHex).put("new_submission_nonce", d.getString("new_submission_nonce")).put("new_choices", d.getJSONArray("new_choices")))
+            .put("voter_pub_key", key.publicKeyHex).put("new_submission_nonce", d.getString("new_submission_nonce")).put("new_choices", d.getJSONArray("new_choices"))
+            .apply { d.optString("commitment").takeIf { it.isNotEmpty() }?.let { put("commitment", it) } })
         val co = org.cosignRecovery(approval)
-        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature")))
+        val auth = JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature"))
+        co.optString("chain_reconciliation_signature").takeIf { it.isNotEmpty() }?.let { auth.put("chain_reconciliation_signature", it) }
+        d.put("recovery_authorization", auth)
         org.submitBallot(draft.envelope)
         return draft
     }
