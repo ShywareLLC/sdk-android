@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.sayists.shyware"
-version = "0.4.28"
+version = "0.4.29"
 
 android {
     namespace = "com.sayists.shyware"
@@ -32,6 +32,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // The JVM unit tests load the macOS build of the zk membership prover.
+    testOptions { unitTests.all { it.systemProperty("java.library.path", file("src/test/jniLibs").absolutePath) } }
 
     // kotlinOptions {} removed: AGP 9's built-in Kotlin support no longer
     // exposes this DSL (see the org.jetbrains.kotlin.android removal

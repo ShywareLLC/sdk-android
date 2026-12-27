@@ -73,7 +73,11 @@ object TenantBallot {
      * only the commitment, and the result's [Ballot.sealed] must be kept with
      * the poll's key to [reveal] the ballot once the poll is paused.
      */
-    fun cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>, sealed: Boolean = false): Ballot {
+    /** membership: on a zk poll, the member's secret and the registry's leaves (and root); the cast proves membership for this key and nonce. */
+    data class MembershipInput(val secretHex: String, val leaves: List<String>, val root: String? = null)
+
+    fun cast(pollId: String, key: VoterKey, enrollment: ScopeAttestation, beacon: Beacon, choices: List<String>, sealed: Boolean = false,
+             membership: MembershipInput? = null): Ballot {
         require(choices.isNotEmpty()) { "choices are required" }
         val n = nonce()
         val s = if (sealed) seal(pollId, choices) else null
@@ -81,6 +85,7 @@ object TenantBallot {
         val data = base(pollId, key, enrollment, beacon, msg)
             .put("submission_nonce", n).put("choices", JSONArray(if (sealed) emptyList() else choices))
         s?.let { data.put("commitment", it.commitment) }
+        membership?.let { data.put("membership", Membership.prove(it.secretHex, it.leaves, it.root, pollId, key.publicKeyHex, n).json()) }
         return Ballot(JSONObject().put("type", 2).put("data", data), submissionId(beacon.hash.lowercase(), n), s)
     }
 

@@ -1,0 +1,89 @@
+package com.sayists.shyware
+
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+
+/**
+ * The member registry and zk polls (web clients/utilities/membership.js; core
+ * domain/state/membership.go). At its first IDV scan a device makes a 32-byte
+ * secret that never leaves it and registers the commitment H(secret || 1 || 1)
+ * with a key the enclave attested for the registry scope. A zk poll's cast
+ * proves, in zero knowledge (hash-based, post-quantum, no trusted setup), that
+ * it comes from some registered commitment, with the member's one tag for the
+ * poll. The enclave never sees the secret, so it can't cast as the member. The
+ * prover is the chain's own verifier crate (core zk/membership), over JNI.
+ */
+internal object MembershipNative {
+    init { System.loadLibrary("shyware_membership") }
+    @JvmStatic external fun commitment(secret: ByteArray, weight: Int): ByteArray?
+    @JvmStatic external fun tag(secret: ByteArray, poll: ByteArray): ByteArray?
+    @JvmStatic external fun root(leaves: ByteArray): ByteArray?
+    @JvmStatic external fun prove(secret: ByteArray, weight: Int, leaves: ByteArray, index: Int, poll: ByteArray, msg: ByteArray, seed: ByteArray): ByteArray?
+    @JvmStatic external fun verify(proof: ByteArray, root: ByteArray, tag: ByteArray, poll: ByteArray, weight: Int, msg: ByteArray): Boolean
+}
+
+object Membership {
+    /** Every registered commitment's weight (zk polls are unweighted). */
+    const val WEIGHT = 1
+    /** Thumbprint's registry enrollment scope. */
+    const val THUMBPRINT_SCOPE = "~membership"
+    /** A tenant's registry enrollment scope. */
+    fun scope(tenant: String) = "$tenant/membership/registry"
+
+    data class Proof(val root: String, val tag: String, val proofBase64: String) {
+        fun json(): JSONObject = JSONObject().put("root", root).put("tag", tag).put("proof", proofBase64)
+    }
+
+    class NotRegistered : IllegalStateException("this device's commitment is not registered (yet)")
+
+    private fun b32(hex: String) = requireNotNull(hex.takeIf { it.length == 64 }?.hexToBytes()) { "a 32-byte hex value" }
+    private fun flat(leaves: List<String>) = leaves.fold(ByteArray(0)) { acc, l -> acc + b32(l) }
+    private fun random32() = ByteArray(32).also { SecureRandom().nextBytes(it) }
+
+    /** A fresh secret (hex). Keep it with the device's credentials; never send it. */
+    fun newSecret(): String = random32().toHex()
+
+    fun commitment(secretHex: String): String = requireNotNull(MembershipNative.commitment(b32(secretHex), WEIGHT)).toHex()
+    fun tag(secretHex: String, pollId: String): String = requireNotNull(MembershipNative.tag(b32(secretHex), pollId.toByteArray())).toHex()
+    fun root(leaves: List<String>): String = requireNotNull(MembershipNative.root(flat(leaves)) ) { "invalid leaves" }.toHex()
+
+    /** What a zk cast's proof binds: the poll, the ballot key and its nonce. */
+    fun ballotMessage(pollId: String, voterPubHex: String, nonceHex: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest("shyware-membership-ballot-v1\u0000$pollId\u0000$voterPubHex\u0000$nonceHex".toByteArray())
+
+    /** What the device signs to register ("register") or replace ("replace") its commitment. */
+    fun registrationMessage(op: String, nonceHex: String, commitment: String) = "membership-$op:$nonceHex:$commitment".toByteArray()
+
+    /** The proof for one zk cast, from every registry leaf (so the device never names its own). */
+    fun prove(secretHex: String, leaves: List<String>, expectedRoot: String?, pollId: String, voterPubHex: String, nonceHex: String): Proof {
+        val index = leaves.indexOf(commitment(secretHex))
+        if (index < 0) throw NotRegistered()
+        val r = root(leaves)
+        check(expectedRoot == null || expectedRoot == r) { "the registry changed while reading it; read it again" }
+        val proof = MembershipNative.prove(b32(secretHex), WEIGHT, flat(leaves), index, pollId.toByteArray(), ballotMessage(pollId, voterPubHex, nonceHex), random32())
+            ?: throw NotRegistered()
+        return Proof(r, tag(secretHex, pollId), Base64.getEncoder().encodeToString(proof))
+    }
+
+    fun verify(p: Proof, pollId: String, voterPubHex: String, nonceHex: String): Boolean =
+        MembershipNative.verify(Base64.getDecoder().decode(p.proofBase64), b32(p.root), b32(p.tag), pollId.toByteArray(), WEIGHT, ballotMessage(pollId, voterPubHex, nonceHex))
+
+    /**
+     * A registration envelope {op, data}: "register" the first time, "replace"
+     * after losing the secret (the server, as reconciling authority, adds its
+     * approval). key/enrollment: a key the enclave attested for the registry scope.
+     */
+    fun registration(op: String = "register", secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon): JSONObject {
+        require(op == "register" || op == "replace") { "op is register or replace" }
+        val c = commitment(secretHex)
+        val n = random32().toHex()
+        val sig = key.sign(registrationMessage(op, n, c))
+        return JSONObject().put("op", op).put("data", JSONObject()
+            .put("scoping_id", "registry").put("commitment", c).put("voter_pub_key", key.publicKeyHex)
+            .put("voter_sig", Base64.getEncoder().encodeToString(sig))
+            .put("identity_hash", enrollment.identityHash).put("idv_attestation_sig", enrollment.signatureHex)
+            .put("submission_nonce", n).put("beacon_block_hash", beacon.hash.lowercase()).put("beacon_block_height", beacon.height))
+    }
+}
