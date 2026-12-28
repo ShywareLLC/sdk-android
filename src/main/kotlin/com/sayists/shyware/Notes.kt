@@ -363,10 +363,13 @@ class NotesClient(
             JSONObject(call("/recovery/target", JSONObject().put("scoping_id", assetId).put("identity_hash", enrollment.identityHash)
                 .put("device_pub_key", keys.spendPubHex).put("idv_attestation_sig", enrollment.signatureBase64).put("timestamp", ts).put("device_sig", sig)))
         } catch (e: EnrollmentRefusal) { if (e.status == 404) return null else throw e }
-        val notes = records(assetId).optJSONArray("submissions") ?: JSONArray()
+        val recs = records(assetId)
+        val notes = recs.optJSONArray("submissions") ?: JSONArray()
         val live = (0 until notes.length()).map { notes.getJSONObject(it) }.associateBy { it.getString("submission_id") }
+        // Notes this phone already holds stay where they are (a person's other phones aren't lost).
+        val held = Notes.findMine(recs, keys).map { it.note.getString("submission_id") }.toSet()
         val ids = target.optJSONArray("note_ids") ?: JSONArray()
-        val inputs = (0 until ids.length()).map { ids.getString(it) }.filter { it in live }.take(32)
+        val inputs = (0 until ids.length()).map { ids.getString(it) }.filter { it in live && it !in held }.take(32)
         if (inputs.isEmpty()) return null
         val amount = inputs.sumOf { live.getValue(it).getJSONObject("payload").optLong("amount", -1) }
         require(inputs.all { live.getValue(it).getJSONObject("payload").has("amount") }) { "only a public asset's notes can be recovered" }
