@@ -173,6 +173,9 @@ class VoterClient(
         val client = enclave ?: throw IllegalStateException("This deployment has no attestation service")
         val enrolled = client.enrollDeviceSecret(diditSessionId, userId, enrollmentSecretHex, signInIdToken?.invoke())
         secrets.put(deviceKey(), JSONObject(mapOf("device_id" to enrolled.deviceId, "secret_hex" to enrolled.secretHex, "identity_key_hex" to enrolled.identityKeyHex)).toString())
+        // The member registry (zk polls), registered at the scan; a failure
+        // here is retried by the first zk cast.
+        if (tenant == null) runCatching { ensureMembership() }
     }
 
     private fun deviceKey() = "device-secret:$userId"
@@ -180,6 +183,61 @@ class VoterClient(
     private fun device(): EnrolledDevice? = secrets.get(deviceKey())?.let {
         runCatching { JSONObject(it).run { EnrolledDevice(getString("device_id"), getString("secret_hex"), getString("identity_key_hex")) } }.getOrNull()
     }
+
+    // MARK: - Member registry (zk polls; core domain/state/membership.go)
+
+    private fun membershipKey() = "membership-secret:$userId"
+
+    /** The registry as the chain publishes it: commitments in order, members' identity hashes. */
+    private suspend fun registry(): Pair<List<String>, Set<String>> {
+        val o = JSONObject(String(get("/membership")))
+        fun list(k: String) = o.optJSONArray(k)?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList()
+        return list("leaves") to list("members").toSet()
+    }
+
+    /**
+     * Registers this device's membership commitment (Thumbprint's own ledger):
+     * a 32-byte secret made here and never sent, its commitment published in
+     * the registry through the gate. A member whose registration is on the
+     * ledger under another secret (a lost phone) replaces it; the relay, as
+     * reconciling authority, approves the replacement for the same enrolled
+     * identity. Returns true once this device's commitment is on the ledger;
+     * false while a registration it just sent waits for the next release.
+     */
+    suspend fun ensureMembership(): Boolean {
+        check(tenant == null) { "A tenant's members register through its server (twoListRoutes core membership)" }
+        val client = enclave ?: throw IllegalStateException("This deployment has no attestation service")
+        val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
+        val secret = secrets.get(membershipKey()) ?: Membership.newSecret().also { secrets.put(membershipKey(), it) }
+        val (leaves, members) = registry()
+        if (Membership.commitment(secret) in leaves) return true
+        val key = VoterKey.random()
+        val a = client.attestKey(userId, device, key.publicKeyHex, Membership.THUMBPRINT_SCOPE, ledger)
+        val op = if (a.identityHash in members) "replace" else "register"
+        val (hash, height) = beacon()
+        val envelope = Membership.registration(op, secret, key, ScopeAttestation(a.identityHash, a.signature.toHex(), Membership.THUMBPRINT_SCOPE), TenantBallot.Beacon(hash, height))
+        val bytes = envelope.toString().toByteArray()
+        postRaw("/membership/register", bytes, attestation?.invoke(bytes))
+        return false
+    }
+
+    /** Whether `pollId` is a zk poll (its casts prove membership). */
+    private suspend fun isZkPoll(pollId: String): Boolean =
+        runCatching { JSONObject(String(get("/polls/$pollId"))).let { it.optJSONObject("poll") ?: it }.optBoolean("zk", false) }.getOrDefault(false)
+
+    /** A zk cast's proof for this key and nonce, or MembershipPending while the registration waits. */
+    private suspend fun membershipProof(pollId: String, key: VoterKey, nonce: String): Membership.Proof {
+        val secret = secrets.get(membershipKey())
+        if (secret != null) {
+            val (leaves, _) = registry()
+            if (Membership.commitment(secret) in leaves) return Membership.prove(secret, leaves, null, pollId, key.publicKeyHex, nonce)
+        }
+        ensureMembership()
+        throw MembershipPending()
+    }
+
+    /** This device's registration was sent and is not on the ledger yet; cast again shortly. */
+    class MembershipPending : IllegalStateException("Your membership is being registered on the ledger; try again in a minute")
 
     // MARK: - Ballots
 
@@ -207,6 +265,7 @@ class VoterClient(
             .put("beacon_block_hash", hash).put("beacon_block_height", height).put("timestamp", System.currentTimeMillis() / 1000)
             .put("voter_pub_key", key.publicKeyHex)
             .put("voter_sig", Base64.getEncoder().encodeToString(key.sign(BallotSigMessage.cast(nonce, pollId, listOf(choice)))))
+        if (tenant == null && isZkPoll(pollId)) data.put("membership", membershipProof(pollId, key, nonce).json())
         attested(pollId, key, data)
         return JSONObject().put("type", 2).put("signature", "AQ==").put("data", data).toString() to deriveBallotId(hash, nonce)
     }
