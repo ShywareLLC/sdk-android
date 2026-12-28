@@ -202,9 +202,12 @@ class VoterClient(
      * ledger under another secret (a lost phone) replaces it; the relay, as
      * reconciling authority, approves the replacement for the same enrolled
      * identity. Returns true once this device's commitment is on the ledger;
-     * false while a registration it just sent waits for the next release.
+     * false while a registration it just sent waits for the next release. A
+     * member holds one commitment: a person registered from another device
+     * gets [MembershipElsewhere] unless [replace] (the person's choice to move
+     * it here; the other device stops proving).
      */
-    suspend fun ensureMembership(): Boolean {
+    suspend fun ensureMembership(replace: Boolean = false): Boolean {
         check(tenant == null) { "A tenant's members register through its server (twoListRoutes core membership)" }
         val client = enclave ?: throw IllegalStateException("This deployment has no attestation service")
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
@@ -214,6 +217,7 @@ class VoterClient(
         val key = VoterKey.random()
         val a = client.attestKey(userId, device, key.publicKeyHex, Membership.THUMBPRINT_SCOPE, ledger)
         val op = if (a.identityHash in members) "replace" else "register"
+        if (op == "replace" && !replace) throw MembershipElsewhere()
         val (hash, height) = beacon()
         val envelope = Membership.registration(op, secret, key, ScopeAttestation(a.identityHash, a.signature.toHex(), Membership.THUMBPRINT_SCOPE), TenantBallot.Beacon(hash, height))
         val bytes = envelope.toString().toByteArray()
@@ -238,6 +242,9 @@ class VoterClient(
 
     /** This device's registration was sent and is not on the ledger yet; cast again shortly. */
     class MembershipPending : IllegalStateException("Your membership is being registered on the ledger; try again in a minute")
+
+    /** This person's membership is registered from another device; ensureMembership(replace = true) moves it here. */
+    class MembershipElsewhere : IllegalStateException("Your membership is on another device; move it to this one to vote in this poll here")
 
     // MARK: - Ballots
 
