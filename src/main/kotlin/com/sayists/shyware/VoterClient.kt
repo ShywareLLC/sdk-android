@@ -196,30 +196,26 @@ class VoterClient(
     }
 
     /**
-     * Registers this device's membership commitment (Thumbprint's own ledger):
-     * a 32-byte secret made here and never sent, its commitment published in
-     * the registry through the gate. A member whose registration is on the
-     * ledger under another secret (a lost phone) replaces it; the relay, as
-     * reconciling authority, approves the replacement for the same enrolled
-     * identity. Returns true once this device's commitment is on the ledger;
-     * false while a registration it just sent waits for the next release. A
-     * member holds one commitment: a person registered from another device
-     * gets [MembershipElsewhere] unless [replace] (the person's choice to move
-     * it here; the other device stops proving).
+     * Registers this device's membership commitment (Thumbprint's own ledger),
+     * its empty vote: a 32-byte secret made here and never sent, its commitment
+     * published in the registry through the gate. Every device a person uses
+     * registers its own, each attested for its own scope. Returns true once
+     * this device's commitment is on the ledger; false while a registration it
+     * just sent waits for the next release.
      */
-    suspend fun ensureMembership(replace: Boolean = false): Boolean {
+    suspend fun ensureMembership(): Boolean {
         check(tenant == null) { "A tenant's members register through its server (twoListRoutes core membership)" }
         val client = enclave ?: throw IllegalStateException("This deployment has no attestation service")
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
         val secret = secrets.get(membershipKey()) ?: Membership.newSecret().also { secrets.put(membershipKey(), it) }
-        val (leaves, members) = registry()
-        if (Membership.commitment(secret) in leaves) return true
+        val (leaves, _) = registry()
+        val commitment = Membership.commitment(secret)
+        if (commitment in leaves) return true
         val key = VoterKey.random()
-        val a = client.attestKey(userId, device, key.publicKeyHex, Membership.THUMBPRINT_SCOPE, ledger)
-        val op = if (a.identityHash in members) "replace" else "register"
-        if (op == "replace" && !replace) throw MembershipElsewhere()
+        val scope = Membership.registrationScope(commitment)
+        val a = client.attestKey(userId, device, key.publicKeyHex, scope, ledger)
         val (hash, height) = beacon()
-        val envelope = Membership.registration(op, secret, key, ScopeAttestation(a.identityHash, a.signature.toHex(), Membership.THUMBPRINT_SCOPE), TenantBallot.Beacon(hash, height))
+        val envelope = Membership.registration(secret, key, ScopeAttestation(a.identityHash, a.signature.toHex(), scope), TenantBallot.Beacon(hash, height))
         val bytes = envelope.toString().toByteArray()
         postRaw("/membership/register", bytes, attestation?.invoke(bytes))
         return false
@@ -242,9 +238,6 @@ class VoterClient(
 
     /** This device's registration was sent and is not on the ledger yet; cast again shortly. */
     class MembershipPending : IllegalStateException("Your membership is being registered on the ledger; try again in a minute")
-
-    /** This person's membership is registered from another device; ensureMembership(replace = true) moves it here. */
-    class MembershipElsewhere : IllegalStateException("Your membership is on another device; move it to this one to vote in this poll here")
 
     // MARK: - Ballots
 

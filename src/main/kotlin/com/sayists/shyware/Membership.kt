@@ -7,13 +7,16 @@ import java.util.Base64
 
 /**
  * The member registry and zk polls (web clients/utilities/membership.js; core
- * domain/state/membership.go). At its first IDV scan a device makes a 32-byte
- * secret that never leaves it and registers the commitment H(secret || 1 || 1)
- * with a key the enclave attested for the registry scope. A zk poll's cast
- * proves, in zero knowledge (hash-based, post-quantum, no trusted setup), that
- * it comes from some registered commitment, with the member's one tag for the
- * poll. The enclave never sees the secret, so it can't cast as the member. The
- * prover is the chain's own verifier crate (core zk/membership), over JNI.
+ * domain/state/membership.go). After its IDV scan each device makes a 32-byte
+ * secret that never leaves it and registers the commitment H(secret || 1 || 1),
+ * its empty vote, with a key the enclave attested for that registration's own
+ * scope ([registrationScope]), so a person's registrations share no identity
+ * hash. A zk poll's cast proves, in zero knowledge (hash-based, post-quantum,
+ * no trusted setup), that it comes from some registered commitment, with that
+ * commitment's one tag for the poll. The enclave never sees the secret, so it
+ * can't cast as the device. Every device a person uses registers; one vote per
+ * person per poll is the poll's own rule. The prover is the chain's own
+ * verifier crate (core zk/membership), over JNI.
  */
 internal object MembershipNative {
     init { System.loadLibrary("shyware_membership") }
@@ -27,10 +30,11 @@ internal object MembershipNative {
 object Membership {
     /** Every registered commitment's weight (zk polls are unweighted). */
     const val WEIGHT = 1
-    /** Thumbprint's registry enrollment scope. */
-    const val THUMBPRINT_SCOPE = "~membership"
-    /** A tenant's registry enrollment scope. */
-    fun scope(tenant: String) = "$tenant/membership/registry"
+    /** The scope one registration is attested for: Thumbprint's chain without a tenant, "<tenant>/membership/<commitment>" with one. */
+    fun registrationScope(commitment: String, tenant: String? = null): String {
+        b32(commitment)
+        return tenant?.let { "$it/membership/$commitment" } ?: "~membership:$commitment"
+    }
 
     data class Proof(val root: String, val tag: String, val proofBase64: String) {
         fun json(): JSONObject = JSONObject().put("root", root).put("tag", tag).put("proof", proofBase64)
@@ -53,7 +57,7 @@ object Membership {
     fun ballotMessage(pollId: String, voterPubHex: String, nonceHex: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest("shyware-membership-ballot-v1\u0000$pollId\u0000$voterPubHex\u0000$nonceHex".toByteArray())
 
-    /** What the device signs to register ("register") or replace ("replace") its commitment. */
+    /** What the device signs to register its commitment (op "register"). */
     fun registrationMessage(op: String, nonceHex: String, commitment: String) = "membership-$op:$nonceHex:$commitment".toByteArray()
 
     /** The proof for one zk cast, from every registry leaf (so the device never names its own). */
@@ -71,12 +75,11 @@ object Membership {
         MembershipNative.verify(Base64.getDecoder().decode(p.proofBase64), b32(p.root), b32(p.tag), pollId.toByteArray(), WEIGHT, ballotMessage(pollId, voterPubHex, nonceHex))
 
     /**
-     * A registration envelope {op, data}: "register" the first time, "replace"
-     * after losing the secret (the server, as reconciling authority, adds its
-     * approval). key/enrollment: a key the enclave attested for the registry scope.
+     * A registration envelope {op: "register", data}. key/enrollment: a key the
+     * enclave attested for [registrationScope] of this secret's commitment.
      */
-    fun registration(op: String = "register", secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon): JSONObject {
-        require(op == "register" || op == "replace") { "op is register or replace" }
+    fun registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon): JSONObject {
+        val op = "register"
         val c = commitment(secretHex)
         val n = random32().toHex()
         val sig = key.sign(registrationMessage(op, n, c))
