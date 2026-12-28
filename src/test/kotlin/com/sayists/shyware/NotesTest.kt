@@ -4,6 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
@@ -87,6 +88,24 @@ class NotesTest {
         val d = burn.envelope.getJSONObject("data"); val m = Notes.message("oneway", burn.envelope)
         assertTrue(mldsaVerifies(authority.publicHex, m, d.getString("authority_sig")))
         assertTrue(MembershipNative.verifySpend(Base64.getDecoder().decode(d.getString("proof")), owned.note.getString("owner_hash").hexToBytes()!!, Notes.payMessage(burn.envelope)))
+    }
+
+    @Test fun aRecoveryMovesTheNamedNotesIntoOneNoteForTheNewAddress() {
+        val fresh = ReceiveKeys.random()
+        val beacon = Notes.Beacon("ab".repeat(32), 9)
+        val inputs = listOf("01".repeat(32), "02".repeat(32))
+        val r = Notes.buildRecover("usdce", beacon, inputs, 100, address(fresh))
+        val d = r.envelope.getJSONObject("data")
+        assertEquals("recover", r.envelope.getString("op"))
+        assertEquals(inputs, (0 until 2).map { d.getJSONArray("inputs").getString(it) })
+        assertEquals(1, d.getJSONArray("outputs").length())
+        assertEquals(100L, d.getJSONArray("outputs").getJSONObject(0).getLong("amount"))
+        assertEquals(listOf(Notes.noteId(beacon.hash, d.getString("submission_nonce"), 0)), r.noteIds)
+        // The new keys find (and so can spend) the recovered note.
+        val published = JSONObject().put("submissions", JSONArray().put(published(d.getJSONArray("outputs").getJSONObject(0), r.noteIds[0])))
+        assertEquals(100L, Notes.findMine(published, fresh).single().amount)
+        assertEquals("shyware-recovery-target:v1:oneway/notes/usdce:${"e".repeat(64)}:7", Notes.recoveryTargetMessage("oneway", "usdce", "e".repeat(64), 7))
+        assertThrows(IllegalArgumentException::class.java) { Notes.buildRecover("usdce", beacon, emptyList(), 1, address(fresh)) }
     }
 
     @Test fun receiveKeysPersistPerTenant() {

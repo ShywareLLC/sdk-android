@@ -213,6 +213,22 @@ object Notes {
             .put("beacon_block_hash", hash).put("beacon_block_height", beacon.height)
     }
 
+    /** What a device signs to ask the RA which of its person's notes to recover. */
+    fun recoveryTargetMessage(tenant: String, assetId: String, identityHash: String, timestamp: Long) =
+        "shyware-recovery-target:v1:$tenant/notes/$assetId:$identityHash:$timestamp"
+
+    /**
+     * A recovery of a lost phone's notes (op "recover"): `inputs` (live note
+     * ids the RA named) into one note for `address` (this device's new one).
+     * The caller adds data.recovery_authorization once the enclave and the RA
+     * approve it ([NotesClient.recoverNotes]).
+     */
+    fun buildRecover(assetId: String, beacon: Beacon, inputs: List<String>, amount: Long, address: JSONObject): Envelope {
+        require(inputs.isNotEmpty() && inputs.size <= 32 && inputs.all { HEX32.matches(it) }) { "a recovery moves 1 to 32 notes" }
+        val d = base(assetId, beacon).put("inputs", JSONArray(inputs)).put("outputs", JSONArray(listOf(payTo(address, amount))))
+        return withIds(JSONObject().put("op", "recover").put("data", d))
+    }
+
     private fun withIds(envelope: JSONObject): Envelope {
         val d = envelope.getJSONObject("data")
         return Envelope(envelope, (0 until d.getJSONArray("outputs").length()).map { noteId(d.getString("beacon_block_hash"), d.getString("submission_nonce"), it) })
@@ -320,4 +336,53 @@ class NotesClient(
     suspend fun submit(envelope: JSONObject): JSONObject = JSONObject(call("/submit", envelope))
     /** This device's notes of an asset. */
     suspend fun mine(assetId: String, keys: ReceiveKeys): List<Notes.Owned> = Notes.findMine(records(assetId), keys)
+
+    /**
+     * Registers a receive address with the tenant's reconciling authority
+     * (mounted at this prefix), so notes paid to it can be recovered after a
+     * lost phone. Call once per address, with the enrollment it was issued from.
+     */
+    suspend fun registerAddress(address: JSONObject, enrollment: ScopeAttestation): JSONObject =
+        JSONObject(call("/recovery/address", JSONObject().put("address", address).put("identity_hash", enrollment.identityHash).put("idv_attestation_sig", enrollment.signatureBase64)))
+
+    data class Recovered(val noteIds: List<String>, val inputs: List<String>, val amount: Long)
+
+    /**
+     * After a lost phone: moves the person's notes of `assetId` to `address`
+     * (this device's, issued from `enrollment` for the same identity). The RA
+     * names the notes by id, the enclave approves the exact move after the
+     * Didit credential proves the person, the RA co-signs, and the gate and
+     * the chain check both. Public assets only. Null when nothing is linked.
+     */
+    suspend fun recoverNotes(gateBase: String, ledger: String, tenant: String, assetId: String, device: DiditDevice,
+                             keys: ReceiveKeys, address: JSONObject, enrollment: ScopeAttestation): Recovered? {
+        require(address.optString("spend_pub") == keys.spendPubHex) { "the address isn't these keys'" }
+        val ts = System.currentTimeMillis() / 1000
+        val sig = Base64.getEncoder().encodeToString(keys.sign(Notes.recoveryTargetMessage(tenant, assetId, enrollment.identityHash, ts).toByteArray()))
+        val target = try {
+            JSONObject(call("/recovery/target", JSONObject().put("scoping_id", assetId).put("identity_hash", enrollment.identityHash)
+                .put("device_pub_key", keys.spendPubHex).put("idv_attestation_sig", enrollment.signatureBase64).put("timestamp", ts).put("device_sig", sig)))
+        } catch (e: EnrollmentRefusal) { if (e.status == 404) return null else throw e }
+        val notes = records(assetId).optJSONArray("submissions") ?: JSONArray()
+        val live = (0 until notes.length()).map { notes.getJSONObject(it) }.associateBy { it.getString("submission_id") }
+        val ids = target.optJSONArray("note_ids") ?: JSONArray()
+        val inputs = (0 until ids.length()).map { ids.getString(it) }.filter { it in live }.take(32)
+        if (inputs.isEmpty()) return null
+        val amount = inputs.sumOf { live.getValue(it).getJSONObject("payload").optLong("amount", -1) }
+        require(inputs.all { live.getValue(it).getJSONObject("payload").has("amount") }) { "only a public asset's notes can be recovered" }
+        val built = Notes.buildRecover(assetId, beacon(), inputs, amount, address)
+        val d = built.envelope.getJSONObject("data")
+        val scope = "$tenant/notes/$assetId"
+        val approvalData = JSONObject().put("scoping_id", assetId).put("identity_hash", enrollment.identityHash).put("inputs", JSONArray(inputs))
+            .put("submission_nonce", d.getString("submission_nonce")).put("beacon_block_hash", d.getString("beacon_block_hash"))
+            .put("outputs_hash", Notes.outputsHash(d.getJSONArray("outputs")))
+        val (status, approval) = postJson(http, gateBase.trimEnd('/') + "/recovery/tenant/authorize",
+            TenantEnrollment.deviceProof(device, keys.spendPubHex, scope) + mapOf("ledger" to ledger, "scope" to scope, "op" to "recover", "voter_pub_key" to keys.spendPubHex, "data" to approvalData))
+        if (status !in 200..299) throw refusal(status, approval, "Enclave HTTP $status")
+        val co = JSONObject(call("/recovery/cosign", approval))
+        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature"))
+            .put("chain_reconciliation_signature", co.getString("chain_reconciliation_signature")))
+        submit(built.envelope)
+        return Recovered(built.noteIds, inputs, amount)
+    }
 }
