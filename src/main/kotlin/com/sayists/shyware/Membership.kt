@@ -25,11 +25,13 @@ internal object MembershipNative {
     @JvmStatic external fun root(leaves: ByteArray): ByteArray?
     @JvmStatic external fun prove(secret: ByteArray, weight: Int, leaves: ByteArray, index: Int, poll: ByteArray, msg: ByteArray, seed: ByteArray): ByteArray?
     @JvmStatic external fun verify(proof: ByteArray, root: ByteArray, tag: ByteArray, poll: ByteArray, weight: Int, msg: ByteArray): Boolean
-    // Note spends (zk/membership notes.rs): secrets and tags are 32 bytes per input, concatenated.
+    // Note transfers (zk/membership notes.rs): an input is secret32 | tag32 | amount u64 LE | blind32,
+    // an output amount u64 LE | blind32, concatenated; owners/values 32 bytes each.
     @JvmStatic external fun notePoint(secret: ByteArray): ByteArray?
     @JvmStatic external fun noteOwner(point: ByteArray, tag: ByteArray): ByteArray?
-    @JvmStatic external fun proveSpend(secrets: ByteArray, tags: ByteArray, msg: ByteArray, seed: ByteArray): ByteArray?
-    @JvmStatic external fun verifySpend(proof: ByteArray, owners: ByteArray, msg: ByteArray): Boolean
+    @JvmStatic external fun noteValue(amount: Long, blind: ByteArray): ByteArray?
+    @JvmStatic external fun proveTransfer(inputs: ByteArray, outputs: ByteArray, mint: Long, burn: Long, msg: ByteArray, seed: ByteArray): ByteArray?
+    @JvmStatic external fun verifyTransfer(proof: ByteArray, owners: ByteArray, ins: ByteArray, outs: ByteArray, mint: Long, burn: Long, msg: ByteArray): Boolean
 }
 
 object Membership {

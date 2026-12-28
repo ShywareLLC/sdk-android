@@ -20,14 +20,19 @@ import java.util.Base64
 
 // Wire notes (core domain/state/shynotes; the gate's half is the IDV
 // enclave's notesPublication.cjs; web: clients/utilities/notesClient.js).
-// Money as two lists: each note is a List 1 entry {amount, kem_ct} under a
-// one-time owner commitment; List 2 holds one holder hash per note that only
-// the gate can derive. Payer initiated: the payee's reusable receive address
-// (an ML-KEM-768 receive key, an ML-DSA-65 device key and a spend point,
-// attested by the enclave) lets any payer write a note only the payee can find
-// and spend. A note's owner is Poseidon2(spend point || tag); spending proves
-// knowledge of the spend secret and tag in zero knowledge (zk/membership
-// notes.rs), checked by the chain, which never sees a spend key or point.
+// Money as two lists: each note is a List 1 entry {commitment, amount_ct,
+// kem_ct} under a one-time owner commitment; List 2 holds one holder hash per
+// note that only the gate can derive. Every amount is hidden: commitment =
+// Poseidon2(amount limbs, blind), amount_ct the amount masked, both from the
+// KEM shared secret, so only payer and payee read it. Payer initiated: the
+// payee's reusable receive address (an ML-KEM-768 receive key, an ML-DSA-65
+// device key and a spend point, attested by the enclave) lets any payer write
+// a note only the payee can find and spend. One zero-knowledge transfer proof
+// per payment (zk/membership notes.rs) shows the payer holds every input's
+// spend secret and tag and that inputs = outputs + burn; the chain checks it
+// and sees no spend key, address or amount. Mint and burn amounts are public,
+// so supply is. A person's devices share one set of receive keys
+// ([DeviceLink], [Notes.linkPayload]); there is no recovery path for notes.
 
 /**
  * A payee's receive keys: an ML-DSA-65 spend key (32-byte seed) and an
@@ -60,6 +65,8 @@ class ReceiveKeys internal constructor(private val spendSeed: ByteArray, private
     fun decapsulate(cipherText: ByteArray): ByteArray = MLKEMExtractor(kem).extractSecret(cipherText)
 
     internal fun seedsHex(): String = spendSeed.toHex() + ":" + kemSeed.toHex()
+    internal val spendSeedHex: String get() = spendSeed.toHex()
+    internal val kemSeedHex: String get() = kemSeed.toHex()
 }
 
 /** Receive keys per tenant, in the app's [SecretStore]: one address's keys, reused for every payment. */
@@ -71,7 +78,12 @@ class ReceiveKeyStore(private val store: SecretStore) {
         val spend = s.hexToBytes(); val kem = k.hexToBytes()
         if (spend?.size == 32 && kem?.size == 64) ReceiveKeys(spend, kem) else null
     }
-    /** Forgets the keys; notes still held under them become unspendable. */
+    /** Keeps keys and their address another of the person's devices sent ([Notes.fromLink]). */
+    fun adopt(tenant: String, keys: ReceiveKeys, address: JSONObject) {
+        store.put(key(tenant), keys.seedsHex())
+        saveAddress(tenant, address)
+    }
+    /** Forgets the keys; notes still held under them become unspendable unless another device holds them. */
     fun forget(tenant: String) = store.remove(key(tenant))
 
     /** The receive address for these keys, kept with them (it is public). */
@@ -81,26 +93,25 @@ class ReceiveKeyStore(private val store: SecretStore) {
 
 object Notes {
     const val KEM_CIPHERTEXT_BYTES = 1088
+    /** The largest amount one note holds (the transfer circuit's range). */
+    const val MAX_AMOUNT = (1L shl 48) - 1
+    const val MAX_INPUTS = 8
+    const val MAX_OUTPUTS = 8
     private val HEX32 = Regex("^[0-9a-f]{64}$")
     private val ASSET = Regex("^[a-z0-9][a-z0-9._-]{0,63}$")
 
     data class Beacon(val hash: String, val height: Long)
     data class Envelope(val envelope: JSONObject, val noteIds: List<String>)
-    /**
-     * A note these keys can spend: the published note and its tag. On a
-     * committed asset, [opened] is the amount read from the masked amount and
-     * checked against the commitment, and [blind] its opening.
-     */
-    data class Owned(val note: JSONObject, val tag: String, val opened: Long? = null, val blind: String? = null) {
-        val amount: Long get() = opened ?: note.getJSONObject("payload").getLong("amount")
-    }
-    /** The blind and amount mask payer and payee derive from a committed note's KEM shared secret. */
+    /** A note these keys can spend: the published note, its tag, and its opening (amount, blind). */
+    data class Owned(val note: JSONObject, val tag: String, val amount: Long, val blind: String)
+    /** The blind and amount mask payer and payee derive from a note's KEM shared secret. */
     data class AmountKeys(val blind: String, val mask: ByteArray)
     /** An [Owned] note with the keys and address that own it, ready to spend. */
     data class Spendable(val owned: Owned, val keys: ReceiveKeys, val address: JSONObject)
+    /** One output: [output] goes in the envelope; the opening ([amount], [blind]) stays with the payer to prove with. */
+    data class Paid(val output: JSONObject, val amount: Long, val blind: String)
 
     fun receiveScope(tenant: String) = "$tenant/notes/receive"
-    const val MAX_INPUTS = 8
     fun addressRequestMessage(tenant: String, kemPubHex: String, spendPointHex: String) = "shynotes-address-request-v2:$tenant:$kemPubHex:$spendPointHex"
 
     private fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -110,11 +121,17 @@ object Notes {
     fun addressId(a: JSONObject): String =
         sha256Hex("shynotes-address-v2\u0000${a.getString("tenant")}\u0000${a.getString("kem_pub")}\u0000${a.getString("spend_pub")}\u0000${a.getString("spend_point")}\u0000${a.getString("holder")}")
 
-    /** A note's owner: Poseidon2(spend point || tag), as the chain's spend proof sees it. */
+    /** A note's owner: Poseidon2(spend point || tag), as the chain's transfer proof sees it. */
     fun noteOwner(spendPointHex: String, tagHex: String): String {
         val p = spendPointHex.hexToBytes(); val t = tagHex.hexToBytes()
         require(p?.size == 32 && t?.size == 32) { "a spend point and a tag are 32 bytes" }
         return (MembershipNative.noteOwner(p, t) ?: throw IllegalArgumentException("invalid spend point")).toHex()
+    }
+    /** A note's value commitment (core zkmembership.NoteValue). */
+    fun noteValue(amount: Long, blindHex: String): String {
+        val b = blindHex.hexToBytes()
+        require(amount in 0..MAX_AMOUNT && b?.size == 32) { "an amount is 0 to 2^48-1 and a blind 32 bytes" }
+        return (MembershipNative.noteValue(amount, b) ?: throw IllegalArgumentException("invalid amount")).toHex()
     }
     fun tagFromSecret(secret: ByteArray) = sha256("shynotes-tag-v1\u0000".toByteArray() + secret).toHex()
     fun noteId(beaconHex: String, nonceHex: String, index: Int): String =
@@ -123,13 +140,8 @@ object Notes {
     /** What a transfer fixes about its outputs (core shynotes.OutputsHash; the chain recomputes it). */
     fun outputsHash(outputs: JSONArray): String = sha256Hex((0 until outputs.length()).joinToString("\n") { i ->
         val o = outputs.getJSONObject(i)
-        val k = sha256Hex(o.getString("kem_ct"))
-        if (o.has("commitment")) "${o.getString("owner_hash")}:${o.getString("commitment")}:${o.getString("amount_ct")}:$k"
-        else "${o.getString("owner_hash")}:${o.getLong("amount")}:$k"
+        "${o.getString("owner_hash")}:${o.getString("commitment")}:${o.getString("amount_ct")}:${sha256Hex(o.getString("kem_ct"))}"
     })
-
-    /** A committed asset's note commitment (core shynotes.AmountCommitment). */
-    fun amountCommitment(assetId: String, amount: Long, blindHex: String) = sha256Hex("shynotes-amount-v1\u0000$assetId\u0000$amount\u0000$blindHex")
 
     fun amountKeys(secret: ByteArray) = AmountKeys(
         sha256("shynotes-blind-v1\u0000".toByteArray() + secret).toHex(),
@@ -144,64 +156,53 @@ object Notes {
     internal fun unmaskAmount(amountCt: String, mask: ByteArray): Long? {
         val b = runCatching { Base64.getDecoder().decode(amountCt) }.getOrNull()?.takeIf { it.size == 8 } ?: return null
         for (i in 0 until 8) b[i] = (b[i].toInt() xor mask[i].toInt()).toByte()
-        return ByteBuffer.wrap(b).long.takeIf { it >= 1 }
+        return ByteBuffer.wrap(b).long.takeIf { it in 0..MAX_AMOUNT }
     }
 
     private fun inputIds(d: JSONObject) =
         d.optJSONArray("inputs")?.let { a -> (0 until a.length()).joinToString(",") { a.getJSONObject(it).getString("note_id") } }.orEmpty()
 
-    /** The 32 bytes a payment's spend proof is bound to (core shynotes.PayMessage). */
-    fun payMessage(envelope: JSONObject): ByteArray {
-        val d = envelope.getJSONObject("data")
-        return sha256(("shynotes-pay-v2\u0000${d.getString("scoping_id")}\u0000${d.getString("submission_nonce")}\u0000" +
-            "${d.getString("beacon_block_hash")}\u0000${d.optString("burn")}\u0000${inputIds(d)}\u0000${outputsHash(d.getJSONArray("outputs"))}").toByteArray())
-    }
-
-    /** The 32 bytes the tenant authority signs on a mint or a burning payment (to the gate). */
-    fun message(tenant: String, envelope: JSONObject): ByteArray {
+    private fun bound(prefix: String, tenant: String?, envelope: JSONObject): ByteArray {
         val op = envelope.getString("op"); val d = envelope.getJSONObject("data")
         val issuance = if (op == "mint") d.optString("issuance_id") else d.optString("burn")
-        return sha256(("shynotes-$op-authority-v2\u0000$tenant\u0000${d.getString("scoping_id")}\u0000${d.getString("submission_nonce")}\u0000" +
+        val t = if (tenant != null) "$tenant\u0000" else ""
+        return sha256(("shynotes-$op-$prefix\u0000$t${d.getString("scoping_id")}\u0000${d.getString("submission_nonce")}\u0000" +
             "${d.getString("beacon_block_hash")}\u0000$issuance\u0000${inputIds(d)}\u0000${outputsHash(d.getJSONArray("outputs"))}").toByteArray())
     }
+    /** The 32 bytes a transfer's proof is bound to (core shynotes.TransferMessage). */
+    fun transferMessage(envelope: JSONObject): ByteArray = bound("v3", null, envelope)
+    /** The 32 bytes the tenant authority signs on a mint or a burning payment (to the gate). */
+    fun message(tenant: String, envelope: JSONObject): ByteArray = bound("authority-v3", tenant, envelope)
 
-    /**
-     * One output paying `amount` to `address` (the payer's half; the tag goes
-     * to the gate, never the ledger). committedAsset: the asset is committed;
-     * the output also carries the commitment and masked amount the ledger
-     * keeps, and the blind only the gate sees.
-     */
-    fun payTo(address: JSONObject, amount: Long, committedAsset: String? = null): JSONObject {
-        require(amount >= 1) { "an amount is a positive integer in the asset's smallest unit" }
+    /** One output paying `amount` to `address` (the tag goes to the gate, never the ledger). */
+    fun payTo(address: JSONObject, amount: Long): Paid {
+        require(amount in 0..MAX_AMOUNT) { "an amount is an integer from 0 to 2^48-1 in the asset's smallest unit" }
         val kemPub = address.getString("kem_pub").hexToBytes()
         require(kemPub?.size == 1184 && address.getString("spend_pub").length == 3904 && HEX32.matches(address.optString("spend_point"))) { "not a receive address" }
         val sealed = MLKEMGenerator(SecureRandom()).generateEncapsulated(MLKEMPublicKeyParameters(MLKEMParameters.ml_kem_768, kemPub))
         val tag = tagFromSecret(sealed.secret)
-        val out = JSONObject().put("amount", amount).put("kem_ct", Base64.getEncoder().encodeToString(sealed.encapsulation))
-            .put("owner_hash", noteOwner(address.getString("spend_point"), tag)).put("tag", tag).put("address", address)
-        if (committedAsset == null) return out
-        require(ASSET.matches(committedAsset)) { "a committed output names its asset" }
         val k = amountKeys(sealed.secret)
-        return out.put("blind", k.blind).put("commitment", amountCommitment(committedAsset, amount, k.blind)).put("amount_ct", maskAmount(amount, k.mask))
+        val out = JSONObject().put("commitment", noteValue(amount, k.blind)).put("amount_ct", maskAmount(amount, k.mask))
+            .put("kem_ct", Base64.getEncoder().encodeToString(sealed.encapsulation))
+            .put("owner_hash", noteOwner(address.getString("spend_point"), tag)).put("tag", tag).put("address", address)
+        return Paid(out, amount, k.blind)
     }
 
-    /** The notes in an asset's records these keys can spend (one decapsulation each, all on the device). */
+    /** The notes in an asset's records these keys can spend, opened (one decapsulation each, all on the device). */
     fun findMine(records: JSONObject, keys: ReceiveKeys): List<Owned> {
         val notes = records.optJSONArray("submissions") ?: return emptyList()
         return (0 until notes.length()).mapNotNull { i ->
             val note = notes.getJSONObject(i)
-            val ct = runCatching { Base64.getDecoder().decode(note.getJSONObject("payload").getString("kem_ct")) }.getOrNull()
-            if (ct?.size != KEM_CIPHERTEXT_BYTES) return@mapNotNull null
+            val payload = note.optJSONObject("payload") ?: return@mapNotNull null
+            val ct = runCatching { Base64.getDecoder().decode(payload.getString("kem_ct")) }.getOrNull()
+            if (ct?.size != KEM_CIPHERTEXT_BYTES || !HEX32.matches(payload.optString("commitment"))) return@mapNotNull null
             val secret = keys.decapsulate(ct)
             val tag = tagFromSecret(secret)
             if (note.optString("owner_hash") != noteOwner(keys.spendPointHex, tag)) return@mapNotNull null
-            val payload = note.getJSONObject("payload")
-            if (!payload.has("commitment")) return@mapNotNull Owned(note, tag)
-            // A committed note: open it; one whose opening doesn't match can't be spent.
-            val assetId = records.optJSONObject("period")?.optString("period_id").orEmpty()
+            // A note whose masked amount doesn't open its commitment can't be spent: skipped.
             val k = amountKeys(secret)
             val amount = unmaskAmount(payload.optString("amount_ct"), k.mask) ?: return@mapNotNull null
-            if (amountCommitment(assetId, amount, k.blind) != payload.getString("commitment")) null else Owned(note, tag, amount, k.blind)
+            if (noteValue(amount, k.blind) != payload.getString("commitment")) null else Owned(note, tag, amount, k.blind)
         }
     }
 
@@ -213,56 +214,45 @@ object Notes {
             .put("beacon_block_hash", hash).put("beacon_block_height", beacon.height)
     }
 
-    /** What a device signs to ask the RA which of its person's notes to recover. */
-    fun recoveryTargetMessage(tenant: String, assetId: String, identityHash: String, timestamp: Long) =
-        "shyware-recovery-target:v1:$tenant/notes/$assetId:$identityHash:$timestamp"
-
-    /**
-     * A recovery of a lost phone's notes (op "recover"): `inputs` (live note
-     * ids the RA named) into one note for `address` (this device's new one).
-     * The caller adds data.recovery_authorization once the enclave and the RA
-     * approve it ([NotesClient.recoverNotes]).
-     */
-    fun buildRecover(assetId: String, beacon: Beacon, inputs: List<String>, amount: Long, address: JSONObject): Envelope {
-        require(inputs.isNotEmpty() && inputs.size <= 32 && inputs.all { HEX32.matches(it) }) { "a recovery moves 1 to 32 notes" }
-        val d = base(assetId, beacon).put("inputs", JSONArray(inputs)).put("outputs", JSONArray(listOf(payTo(address, amount))))
-        return withIds(JSONObject().put("op", "recover").put("data", d))
-    }
-
     private fun withIds(envelope: JSONObject): Envelope {
         val d = envelope.getJSONObject("data")
         return Envelope(envelope, (0 until d.getJSONArray("outputs").length()).map { noteId(d.getString("beacon_block_hash"), d.getString("submission_nonce"), it) })
     }
 
-    /**
-     * A payment: spends `spend` (1 to 8 notes, one spend proof), pays `outputs`
-     * (from [payTo]); `burn` names a pending burn issuance (then [signAsAuthority]).
-     */
-    @Suppress("UNUSED_PARAMETER")
-    fun buildPay(tenant: String, assetId: String, beacon: Beacon, spend: List<Spendable>, outputs: List<JSONObject>, burn: String? = null): Envelope {
-        require(spend.isNotEmpty()) { "a payment spends at least one note" }
-        require(spend.size <= MAX_INPUTS) { "a payment spends at most 8 notes; pay yourself first to combine them" }
-        val d = base(assetId, beacon)
-            .put("inputs", JSONArray(spend.map { s ->
-                JSONObject().put("note_id", s.owned.note.getString("submission_id")).put("tag", s.owned.tag).put("address", s.address)
-                    .apply { s.owned.blind?.let { put("amount", s.owned.amount).put("blind", it) } }
-            }))
-            .put("outputs", JSONArray(outputs))
-        if (burn != null) { require(HEX32.matches(burn)) { "burn is a pending issuance id" }; d.put("burn", burn) }
-        val envelope = JSONObject().put("op", "pay").put("data", d)
-        val secrets = spend.fold(ByteArray(0)) { a, s -> a + s.keys.spendSecret }
-        val tags = spend.fold(ByteArray(0)) { a, s -> a + s.owned.tag.hexToBytes()!! }
+    private fun u64(v: Long) = ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN).putLong(v).array()
+    private fun prove(inputs: List<Spendable>, outputs: List<Paid>, mint: Long, burn: Long, msg: ByteArray): String {
+        val ins = inputs.fold(ByteArray(0)) { a, s -> a + s.keys.spendSecret + s.owned.tag.hexToBytes()!! + u64(s.owned.amount) + s.owned.blind.hexToBytes()!! }
+        val outs = outputs.fold(ByteArray(0)) { a, p -> a + u64(p.amount) + p.blind.hexToBytes()!! }
         val seed = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val proof = MembershipNative.proveSpend(secrets, tags, payMessage(envelope), seed) ?: throw IllegalStateException("invalid spend")
-        d.put("proof", Base64.getEncoder().encodeToString(proof))
+        val proof = MembershipNative.proveTransfer(ins, outs, mint, burn, msg, seed) ?: throw IllegalStateException("these notes don't balance")
+        return Base64.getEncoder().encodeToString(proof)
+    }
+
+    /**
+     * A payment: spends `spend` (1 to 8 notes), pays `outputs` (from [payTo],
+     * 1 to 8) with one transfer proof; `burn` names a pending burn issuance of
+     * `burnAmount` (then [signAsAuthority]).
+     */
+    fun buildPay(assetId: String, beacon: Beacon, spend: List<Spendable>, outputs: List<Paid>, burn: String? = null, burnAmount: Long = 0): Envelope {
+        require(spend.size in 1..MAX_INPUTS) { "a payment spends 1 to 8 notes; pay yourself first to combine them" }
+        require(outputs.size in 1..MAX_OUTPUTS) { "a payment makes 1 to 8 notes" }
+        val d = base(assetId, beacon)
+            .put("inputs", JSONArray(spend.map { s -> JSONObject().put("note_id", s.owned.note.getString("submission_id")).put("tag", s.owned.tag).put("address", s.address) }))
+            .put("outputs", JSONArray(outputs.map { it.output }))
+        if (burn != null) { require(HEX32.matches(burn) && burnAmount >= 1) { "burn is a pending issuance id and burnAmount its amount" }; d.put("burn", burn) }
+        else require(burnAmount == 0L) { "burnAmount needs its burn issuance" }
+        val envelope = JSONObject().put("op", "pay").put("data", d)
+        d.put("proof", prove(spend, outputs, 0, burnAmount, transferMessage(envelope)))
         return withIds(envelope)
     }
 
-    /** A pending mint issuance placed into outputs; `sign` is a tenant authority key's ML-DSA-65 signer. */
-    fun buildMint(tenant: String, assetId: String, beacon: Beacon, issuanceId: String, outputs: List<JSONObject>, sign: (ByteArray) -> ByteArray): Envelope {
+    /** A pending mint issuance placed into outputs (totalling it), proven; `sign` is a tenant authority key's ML-DSA-65 signer. */
+    fun buildMint(tenant: String, assetId: String, beacon: Beacon, issuanceId: String, outputs: List<Paid>, sign: (ByteArray) -> ByteArray): Envelope {
         require(HEX32.matches(issuanceId)) { "issuanceId is a pending issuance id" }
-        require(outputs.isNotEmpty()) { "a mint places its issuance into at least one note" }
-        val envelope = JSONObject().put("op", "mint").put("data", base(assetId, beacon).put("issuance_id", issuanceId).put("outputs", JSONArray(outputs)))
+        require(outputs.size in 1..MAX_OUTPUTS) { "a mint places its issuance into 1 to 8 notes" }
+        val d = base(assetId, beacon).put("issuance_id", issuanceId).put("outputs", JSONArray(outputs.map { it.output }))
+        val envelope = JSONObject().put("op", "mint").put("data", d)
+        d.put("proof", prove(emptyList(), outputs, outputs.sumOf { it.amount }, 0, transferMessage(envelope)))
         return signAsAuthority(tenant, envelope, sign)
     }
 
@@ -272,21 +262,43 @@ object Notes {
         return withIds(envelope)
     }
 
-    /**
-     * Picks notes (largest first) to pay `amount` to `payee`, with change to
-     * `changeAddress`. On a committed asset pass committedAsset. A committed
-     * redemption burns whole notes: pay yourself the exact amount first, then
-     * burn that note once it is on the ledger.
-     */
-    fun planPayment(mine: List<Spendable>, amount: Long, payee: JSONObject, changeAddress: JSONObject,
-                    committedAsset: String? = null): Pair<List<Spendable>, List<JSONObject>> {
-        require(amount >= 1) { "an amount is a positive integer" }
+    private fun pick(mine: List<Spendable>, amount: Long): Pair<List<Spendable>, Long> {
         val spend = mutableListOf<Spendable>(); var total = 0L
         for (m in mine.sortedByDescending { it.owned.amount }) { if (total >= amount || spend.size == MAX_INPUTS) break; spend += m; total += m.owned.amount }
         if (total < amount) throw IllegalStateException(
             if (mine.sumOf { it.owned.amount } >= amount) "more than 8 notes needed: pay yourself first to combine them" else "insufficient funds")
-        return spend to listOfNotNull(payTo(payee, amount, committedAsset),
-            if (total > amount) payTo(changeAddress, total - amount, committedAsset) else null)
+        return spend to total
+    }
+
+    /** Picks notes (largest first) to pay `amount` to `payee`, with change to `changeAddress`. */
+    fun planPayment(mine: List<Spendable>, amount: Long, payee: JSONObject, changeAddress: JSONObject): Pair<List<Spendable>, List<Paid>> {
+        require(amount >= 1) { "an amount is a positive integer" }
+        val (spend, total) = pick(mine, amount)
+        return spend to listOfNotNull(payTo(payee, amount), if (total > amount) payTo(changeAddress, total - amount) else null)
+    }
+
+    /** Picks notes to burn `amount` (a redemption): the change, a zero note when nothing is left. Pass burnAmount = amount to [buildPay]. */
+    fun planRedemption(mine: List<Spendable>, amount: Long, changeAddress: JSONObject): Pair<List<Spendable>, List<Paid>> {
+        require(amount >= 1) { "an amount is a positive integer" }
+        val (spend, total) = pick(mine, amount)
+        return spend to listOf(payTo(changeAddress, total - amount))
+    }
+
+    /** What one device sends another of the same person's ([DeviceLink.send]): the receive seeds and their address. */
+    fun linkPayload(tenant: String, keys: ReceiveKeys, address: JSONObject): JSONObject {
+        require(address.optString("tenant") == tenant && address.optString("spend_pub") == keys.spendPubHex && address.optString("kem_pub") == keys.kemPubHex) { "the address isn't these keys'" }
+        return JSONObject().put("kind", "shynotes-keys-v1").put("tenant", tenant).put("spend_seed", keys.spendSeedHex).put("kem_seed", keys.kemSeedHex).put("address", address)
+    }
+
+    /** The new device's half: the keys and address from a link payload, checked against each other. */
+    fun fromLink(payload: JSONObject, tenant: String): Pair<ReceiveKeys, JSONObject> {
+        require(payload.optString("kind") == "shynotes-keys-v1" && payload.optString("tenant") == tenant) { "not this app's notes keys" }
+        val spend = payload.optString("spend_seed").hexToBytes(); val kem = payload.optString("kem_seed").hexToBytes()
+        require(spend?.size == 32 && kem?.size == 64) { "not this app's notes keys" }
+        val keys = ReceiveKeys(spend, kem)
+        val a = payload.getJSONObject("address")
+        require(a.optString("tenant") == tenant && a.optString("spend_pub") == keys.spendPubHex && a.optString("kem_pub") == keys.kemPubHex && a.optString("spend_point") == keys.spendPointHex) { "the address isn't these keys'" }
+        return keys to a
     }
 }
 
@@ -336,56 +348,4 @@ class NotesClient(
     suspend fun submit(envelope: JSONObject): JSONObject = JSONObject(call("/submit", envelope))
     /** This device's notes of an asset. */
     suspend fun mine(assetId: String, keys: ReceiveKeys): List<Notes.Owned> = Notes.findMine(records(assetId), keys)
-
-    /**
-     * Registers a receive address with the tenant's reconciling authority
-     * (mounted at this prefix), so notes paid to it can be recovered after a
-     * lost phone. Call once per address, with the enrollment it was issued from.
-     */
-    suspend fun registerAddress(address: JSONObject, enrollment: ScopeAttestation): JSONObject =
-        JSONObject(call("/recovery/address", JSONObject().put("address", address).put("identity_hash", enrollment.identityHash).put("idv_attestation_sig", enrollment.signatureBase64)))
-
-    data class Recovered(val noteIds: List<String>, val inputs: List<String>, val amount: Long)
-
-    /**
-     * After a lost phone: moves the person's notes of `assetId` to `address`
-     * (this device's, issued from `enrollment` for the same identity). The RA
-     * names the notes by id, the enclave approves the exact move after the
-     * Didit credential proves the person, the RA co-signs, and the gate and
-     * the chain check both. Public assets only. Null when nothing is linked.
-     */
-    suspend fun recoverNotes(gateBase: String, ledger: String, tenant: String, assetId: String, device: DiditDevice,
-                             keys: ReceiveKeys, address: JSONObject, enrollment: ScopeAttestation): Recovered? {
-        require(address.optString("spend_pub") == keys.spendPubHex) { "the address isn't these keys'" }
-        val ts = System.currentTimeMillis() / 1000
-        val sig = Base64.getEncoder().encodeToString(keys.sign(Notes.recoveryTargetMessage(tenant, assetId, enrollment.identityHash, ts).toByteArray()))
-        val target = try {
-            JSONObject(call("/recovery/target", JSONObject().put("scoping_id", assetId).put("identity_hash", enrollment.identityHash)
-                .put("device_pub_key", keys.spendPubHex).put("idv_attestation_sig", enrollment.signatureBase64).put("timestamp", ts).put("device_sig", sig)))
-        } catch (e: EnrollmentRefusal) { if (e.status == 404) return null else throw e }
-        val recs = records(assetId)
-        val notes = recs.optJSONArray("submissions") ?: JSONArray()
-        val live = (0 until notes.length()).map { notes.getJSONObject(it) }.associateBy { it.getString("submission_id") }
-        // Notes this phone already holds stay where they are (a person's other phones aren't lost).
-        val held = Notes.findMine(recs, keys).map { it.note.getString("submission_id") }.toSet()
-        val ids = target.optJSONArray("note_ids") ?: JSONArray()
-        val inputs = (0 until ids.length()).map { ids.getString(it) }.filter { it in live && it !in held }.take(32)
-        if (inputs.isEmpty()) return null
-        val amount = inputs.sumOf { live.getValue(it).getJSONObject("payload").optLong("amount", -1) }
-        require(inputs.all { live.getValue(it).getJSONObject("payload").has("amount") }) { "only a public asset's notes can be recovered" }
-        val built = Notes.buildRecover(assetId, beacon(), inputs, amount, address)
-        val d = built.envelope.getJSONObject("data")
-        val scope = "$tenant/notes/$assetId"
-        val approvalData = JSONObject().put("scoping_id", assetId).put("identity_hash", enrollment.identityHash).put("inputs", JSONArray(inputs))
-            .put("submission_nonce", d.getString("submission_nonce")).put("beacon_block_hash", d.getString("beacon_block_hash"))
-            .put("outputs_hash", Notes.outputsHash(d.getJSONArray("outputs")))
-        val (status, approval) = postJson(http, gateBase.trimEnd('/') + "/recovery/tenant/authorize",
-            TenantEnrollment.deviceProof(device, keys.spendPubHex, scope) + mapOf("ledger" to ledger, "scope" to scope, "op" to "recover", "voter_pub_key" to keys.spendPubHex, "data" to approvalData))
-        if (status !in 200..299) throw refusal(status, approval, "Enclave HTTP $status")
-        val co = JSONObject(call("/recovery/cosign", approval))
-        d.put("recovery_authorization", JSONObject(approval.toString()).put("reconciliation_signature", co.getString("reconciliation_signature"))
-            .put("chain_reconciliation_signature", co.getString("chain_reconciliation_signature")))
-        submit(built.envelope)
-        return Recovered(built.noteIds, inputs, amount)
-    }
 }
