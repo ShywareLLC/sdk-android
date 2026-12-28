@@ -25,13 +25,18 @@ internal object MembershipNative {
     @JvmStatic external fun root(leaves: ByteArray): ByteArray?
     @JvmStatic external fun prove(secret: ByteArray, weight: Int, leaves: ByteArray, index: Int, poll: ByteArray, msg: ByteArray, seed: ByteArray): ByteArray?
     @JvmStatic external fun verify(proof: ByteArray, root: ByteArray, tag: ByteArray, poll: ByteArray, weight: Int, msg: ByteArray): Boolean
-    // Note transfers (zk/membership notes.rs): an input is secret32 | tag32 | amount u64 LE | blind32,
-    // an output amount u64 LE | blind32, concatenated; owners/values 32 bytes each.
-    @JvmStatic external fun notePoint(secret: ByteArray): ByteArray?
+    // Note transfers (zk/membership notes.rs v4): an input is tag32 | amount u64 LE | blind32 | index u32 LE,
+    // an output amount u64 LE | blind32, concatenated; registry and note-tree leaves 32 bytes each.
+    @JvmStatic external fun notePoint(wireKey: ByteArray): ByteArray?
     @JvmStatic external fun noteOwner(point: ByteArray, tag: ByteArray): ByteArray?
     @JvmStatic external fun noteValue(amount: Long, blind: ByteArray): ByteArray?
-    @JvmStatic external fun proveTransfer(inputs: ByteArray, outputs: ByteArray, mint: Long, burn: Long, msg: ByteArray, seed: ByteArray): ByteArray?
-    @JvmStatic external fun verifyTransfer(proof: ByteArray, owners: ByteArray, ins: ByteArray, outs: ByteArray, mint: Long, burn: Long, msg: ByteArray): Boolean
+    @JvmStatic external fun noteNullifier(wireKey: ByteArray, tag: ByteArray): ByteArray?
+    @JvmStatic external fun noteLeaf(owner: ByteArray, value: ByteArray): ByteArray?
+    @JvmStatic external fun deviceLeaf(secret: ByteArray, point: ByteArray): ByteArray?
+    @JvmStatic external fun proveTransfer(wireKey: ByteArray, device: ByteArray, registry: ByteArray, regIndex: Int, notes: ByteArray,
+                                          inputs: ByteArray, outputs: ByteArray, mint: Long, burn: Long, msg: ByteArray, seed: ByteArray): ByteArray?
+    @JvmStatic external fun verifyTransfer(proof: ByteArray, nullifiers: ByteArray, notesRoot: ByteArray, registryRoot: ByteArray, outs: ByteArray,
+                                           mint: Long, burn: Long, msg: ByteArray): Boolean
 }
 
 object Membership {
@@ -84,10 +89,12 @@ object Membership {
     /**
      * A registration envelope {op: "register", data}. key/enrollment: a key the
      * enclave attested for [registrationScope] of this secret's commitment.
+     * pointHex: on a wire tenant, the person's spend point ([WireKeys]): the
+     * leaf registered is then deviceLeaf(secret, point), bound to the person.
      */
-    fun registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon): JSONObject {
+    fun registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon, pointHex: String? = null): JSONObject {
         val op = "register"
-        val c = commitment(secretHex)
+        val c = if (pointHex != null) requireNotNull(MembershipNative.deviceLeaf(b32(secretHex), b32(pointHex))) { "invalid spend point" }.toHex() else commitment(secretHex)
         val n = random32().toHex()
         val sig = key.sign(registrationMessage(op, n, c))
         return JSONObject().put("op", op).put("data", JSONObject()
