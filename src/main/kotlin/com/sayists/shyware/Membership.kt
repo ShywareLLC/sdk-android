@@ -92,6 +92,10 @@ object Membership {
      * pointHex: on a wire tenant, the person's spend point ([WireKeys]): the
      * leaf registered is then deviceLeaf(secret, point), bound to the person.
      */
+    /** As below, with an app's key from [TenantEnrollment.newDeviceKey]. */
+    fun registration(secretHex: String, key: ScopeKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon, pointHex: String? = null): JSONObject =
+        registration(secretHex, key.key, enrollment, beacon, pointHex)
+
     fun registration(secretHex: String, key: VoterKey, enrollment: ScopeAttestation, beacon: TenantBallot.Beacon, pointHex: String? = null): JSONObject {
         val op = "register"
         val c = if (pointHex != null) requireNotNull(MembershipNative.deviceLeaf(b32(secretHex), b32(pointHex))) { "invalid spend point" }.toHex() else commitment(secretHex)

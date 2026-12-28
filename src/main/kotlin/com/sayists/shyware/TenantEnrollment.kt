@@ -61,7 +61,7 @@ data class ScopeAttestation(val identityHash: String, val signatureHex: String, 
 class EnrollmentRefusal(val status: Int, val code: String?, message: String) : Exception(message)
 
 /** A fresh ML-DSA-65 key for one scope (the same scheme as [VoterKey]). */
-class ScopeKey internal constructor(private val key: VoterKey) {
+class ScopeKey internal constructor(internal val key: VoterKey) {
     val publicHex: String get() = key.publicKeyHex
     fun sign(message: ByteArray): ByteArray = key.sign(message)
 }
