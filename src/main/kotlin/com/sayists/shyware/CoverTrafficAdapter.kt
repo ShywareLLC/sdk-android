@@ -33,7 +33,7 @@ class CoverTrafficAdapter(
     }
 
     companion object {
-        const val ENVELOPE_BYTES = 65536 // core DispatchBytes: an ML-DSA-65 ballot is ~12 KB
+        const val ENVELOPE_BYTES = 131072 // core guard.DispatchBytes: fits a zk cast (~59 KB proof, base64) or an ML-DSA-65 recovery change
         fun encode(kind: String, body: JsonElement): ByteArray {
             require(kind in setOf("dummy", "cast", "update")) { "Invalid dispatch kind" }
             val bytes = buildJsonObject {
