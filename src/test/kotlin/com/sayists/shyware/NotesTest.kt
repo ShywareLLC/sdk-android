@@ -15,7 +15,7 @@ class NotesTest {
 
     // An address as the enclave issues it (its signature is the gate's to check).
     private fun address(keys: ReceiveKeys) = JSONObject().put("tenant", "oneway").put("kem_pub", keys.kemPubHex)
-        .put("spend_pub", keys.spendPubHex).put("holder", "aG9sZGVy").put("sig", "c2ln")
+        .put("spend_pub", keys.spendPubHex).put("spend_point", keys.spendPointHex).put("holder", "aG9sZGVy").put("sig", "c2ln")
 
     private fun published(output: JSONObject, id: String) = JSONObject().put("submission_id", id)
         .put("payload", JSONObject().put("amount", output.getLong("amount")).put("kem_ct", output.getString("kem_ct")))
@@ -25,15 +25,20 @@ class NotesTest {
         val keys = ReceiveKeys(ByteArray(32) { 7 }, ByteArray(64) { 7 })
         assertTrue(sha(keys.spendPubHex.hexToBytes()!!).startsWith("d3a1e51e"))
         assertEquals("c12e9e39db6758fc2ba63a638785b04f8efe3d7df23ba09803b4e39ba2fbc707", sha(keys.kemPubHex.hexToBytes()!!))
-        assertEquals(sha("shynotes-owner-v1:aa:bb".toByteArray()), Notes.noteOwner("aa", "bb"))
+        // Spend point and owner (Poseidon2), pinned by the crate, core and web.
+        val point = MembershipNative.notePoint(ByteArray(32) { 7 })!!.toHex()
+        assertEquals("cb4c62575402824c8212726f02a3f26119ce001f54211a5fd9dd4c0b5cbcb04b", point)
+        assertEquals("d6b1372c8724b91ff4f3ce172fdf90233961d45bae92e8646a618a17dbe9f41c", Notes.noteOwner(point, "09".repeat(32)))
+        assertEquals(sha("shynotes-spend-secret-v1\u0000".toByteArray() + ByteArray(32) { 7 }), keys.spendSecret.toHex())
         assertEquals(sha(ByteArray(32) { 0x11 } + ByteArray(32) { 0x22 } + byteArrayOf(0, 0, 0, 1)), Notes.noteId("11".repeat(32), "22".repeat(32), 1))
-        // The same envelope's signed bytes as web's notesMessage.
+        // The same envelope's bytes as web's notesMessage (authority) and payMessage (spend proof).
         val a = JSONObject().put("tenant", "oneway").put("kem_pub", "ab".repeat(1184)).put("spend_pub", "cd".repeat(1952)).put("holder", "aG9sZGVy").put("sig", "x")
         val env = JSONObject().put("op", "pay").put("data", JSONObject().put("scoping_id", "usd").put("submission_nonce", "22".repeat(32))
             .put("beacon_block_hash", "11".repeat(32)).put("inputs", JSONArray().put(JSONObject().put("note_id", "01".repeat(32))))
             .put("outputs", JSONArray().put(JSONObject().put("amount", 5).put("kem_ct", "Y3Q=").put("owner_hash", "ee".repeat(32)).put("address", a)))
             .put("burn", "0b".repeat(32)))
-        assertEquals("3fbd19ca1402e22a3db87d07d554aab218fa31f98bcfd658635f18a3a65a3050", Notes.message("oneway", env).toHex())
+        assertEquals("9fbc150e697b4177f8099023a284650ef984e5b30a943c2298c99f51a5c87d10", Notes.message("oneway", env).toHex())
+        assertEquals("97408d44a29a61f15f4b0f5e7ad489713da3333f68346656060eef3f90b52e32", Notes.payMessage(env).toHex())
     }
 
     @Test fun aPayeeFindsWhatItWasPaidAndNoOneElseDoes() {
@@ -45,9 +50,12 @@ class NotesTest {
         assertEquals(toAlice.getString("tag"), mine[0].tag)
         assertEquals(5L, Notes.findMine(records, bob)[0].amount)
         assertFalse(records.toString().contains(alice.spendPubHex))
+        assertFalse(records.toString().contains(alice.spendPointHex))
     }
 
-    @Test fun payPlansChangeAndEverySpendKeySigns() {
+    private fun owners(spend: List<Notes.Spendable>) = spend.fold(ByteArray(0)) { a, s -> a + s.owned.note.getString("owner_hash").hexToBytes()!! }
+
+    @Test fun payPlansChangeAndOneSpendProofCoversEveryInput() {
         val alice = ReceiveKeys.random(); val bob = ReceiveKeys.random()
         val a = Notes.payTo(address(alice), 60); val b = Notes.payTo(address(alice), 30)
         val records = JSONObject().put("submissions", JSONArray().put(published(a, "01".repeat(32))).put(published(b, "02".repeat(32))))
@@ -59,8 +67,10 @@ class NotesTest {
         val d = pay.envelope.getJSONObject("data")
         assertEquals("ab".repeat(32), d.getString("beacon_block_hash"))
         assertEquals(Notes.noteId(d.getString("beacon_block_hash"), d.getString("submission_nonce"), 1), pay.noteIds[1])
-        val m = Notes.message("oneway", pay.envelope)
-        assertTrue(mldsaVerifies(alice.spendPubHex, m, d.getJSONArray("signatures").getString(1)))
+        val proof = Base64.getDecoder().decode(d.getString("proof"))
+        assertTrue(MembershipNative.verifySpend(proof, owners(spend), Notes.payMessage(pay.envelope)))
+        assertFalse(MembershipNative.verifySpend(proof, owners(spend.take(1)), Notes.payMessage(pay.envelope)))
+        assertFalse(d.has("signatures"))
         assertEquals(1088, Base64.getDecoder().decode(d.getJSONArray("outputs").getJSONObject(0).getString("kem_ct")).size)
         assertTrue(runCatching { Notes.planPayment(mine, 91, address(bob), address(alice)) }.isFailure)
     }
@@ -76,7 +86,7 @@ class NotesTest {
         Notes.signAsAuthority("oneway", burn.envelope, authority::sign)
         val d = burn.envelope.getJSONObject("data"); val m = Notes.message("oneway", burn.envelope)
         assertTrue(mldsaVerifies(authority.publicHex, m, d.getString("authority_sig")))
-        assertTrue(mldsaVerifies(alice.spendPubHex, m, d.getJSONArray("signatures").getString(0)))
+        assertTrue(MembershipNative.verifySpend(Base64.getDecoder().decode(d.getString("proof")), owned.note.getString("owner_hash").hexToBytes()!!, Notes.payMessage(burn.envelope)))
     }
 
     @Test fun receiveKeysPersistPerTenant() {
@@ -105,7 +115,8 @@ class NotesTest {
             .put("outputs", JSONArray().put(JSONObject().put("amount", 5).put("kem_ct", "Y3Q=").put("owner_hash", "ee".repeat(32)).put("address", a)
                 .put("commitment", "aa".repeat(32)).put("amount_ct", "zIR6ewxby7M=")))
             .put("burn", "0b".repeat(32)))
-        assertEquals("290d410d26537aef42538b12b90569b56cbc6dd8ce5b876c721b89cba300e922", Notes.message("oneway", env).toHex())
+        assertEquals("99e9ada725224e794ea9623349ba9bf7311b52956c5a8313fa944c7817ddeca0", Notes.message("oneway", env).toHex())
+        assertEquals("a9935f18c9c467a364e245901ba522f58da1d46a0cc770a006e6fa6fc180086b", Notes.payMessage(env).toHex())
     }
 
     @Test fun aCommittedPayeeOpensItsNoteAndSpendsItWithTheOpening() {
