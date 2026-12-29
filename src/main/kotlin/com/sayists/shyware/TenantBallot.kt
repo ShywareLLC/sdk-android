@@ -1,6 +1,7 @@
 package com.sayists.shyware
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -149,6 +150,49 @@ object TenantBallot {
         org.submitBallot(draft.envelope)
         return draft
     }
+
+    enum class Outcome { CAST, CHANGED, RECOVERED }
+
+    /** The poll's live ballots (a change leaves the old one superseded). */
+    fun live(records: JSONObject): List<JSONObject> = records.optJSONArray("votes")?.let { a ->
+        (0 until a.length()).map { a.getJSONObject(it) }.filter { !it.optBoolean("superseded") }
+    } ?: emptyList()
+
+    /** This key's live ballot in the poll's records, or null. */
+    fun own(records: JSONObject, pollId: String, key: VoterKey): JSONObject? {
+        val owner = ballotOwnerCommitment(key.publicKeyHex, pollId)
+        return live(records).firstOrNull { it.optString("voter_pub_key_hash") == owner }
+    }
+
+    /**
+     * The one vote step for every tenant poll: changes the ballot this key owns,
+     * recovers the person's ballot when another key cast it (an erased or
+     * write-only phone: the enclave approves, the reconciling authority
+     * co-signs), or casts a first ballot. records are the poll's public records.
+     */
+    suspend fun vote(org: OrgClient, enclave: TenantEnrollmentClient, ledger: String, tenant: String, device: DiditDevice,
+                     pollId: String, key: VoterKey, enrollment: ScopeAttestation, records: JSONObject, choices: List<String>,
+                     sealed: Boolean = false): Pair<Ballot, Outcome> {
+        val mine = own(records, pollId, key)
+        val voters = records.optJSONArray("voters")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } } ?: emptyList()
+        return when {
+            mine != null -> change(pollId, key, enrollment, org.beacon(), choices, mine.getString("ballot_id"), sealed = sealed)
+                .also { org.submitBallot(it.envelope) } to Outcome.CHANGED
+            voters.any { it.optString("identity_hash") == enrollment.identityHash } ->
+                recoverAndChange(org, enclave, ledger, tenant, device, pollId, key, enrollment, choices, sealed) to Outcome.RECOVERED
+            else -> cast(pollId, key, enrollment, org.beacon(), choices, sealed).also { org.submitBallot(it.envelope) } to Outcome.CAST
+        }
+    }
+
+    /** Waits (up to timeoutMs) until ballotId is live in records(); false if it never appears. */
+    suspend fun released(ballotId: String, timeoutMs: Long = 120_000, intervalMs: Long = 4000, records: suspend () -> JSONObject): Boolean {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            if (live(records()).any { it.optString("ballot_id") == ballotId }) return true
+            if (System.currentTimeMillis() + intervalMs > end) return false
+            delay(intervalMs)
+        }
+    }
 }
 
 /**
@@ -226,6 +270,13 @@ class OrgClient(
         try { submitter.submit(envelope) } catch (e: TwoListRefusal) { throw refusal(e.status, e.body, "HTTP ${e.status}") }
     suspend fun recoveryTarget(body: JSONObject) = obj("POST", "$ledgerPrefix/recovery/target", body)
     suspend fun cosignRecovery(approval: JSONObject) = obj("POST", "$ledgerPrefix/recovery/cosign", approval)
+
+    /** A poll's public records from the ledger routes (twoListRoutes core "voting"); none yet is empty. */
+    suspend fun pollRecords(pollId: String): JSONObject {
+        val out = try { obj("GET", "$ledgerPrefix/records/${id(pollId)}") }
+            catch (e: EnrollmentRefusal) { if (e.status == 404) return JSONObject().put("votes", JSONArray()).put("voters", JSONArray()) else throw e }
+        return out.optString("records").takeIf { it.isNotEmpty() }?.let(::JSONObject) ?: out
+    }
 
     /** This key's ballot in the poll's public records, or null. */
     suspend fun ownBallot(orgId: String, pollId: String, voterPubHex: String): JSONObject? {
