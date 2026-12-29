@@ -342,8 +342,9 @@ class NotesClient(
     apiBase: String,
     private val prefix: String = "/api/notes",
     private val http: OkHttpClient = OkHttpClient(),
-    private val headers: suspend () -> Map<String, String> = { emptyMap() },
     writeOnly: suspend () -> Boolean = { false },
+    // Last, so a trailing lambda stays the headers (NotesClient(api, http = http) { ... }).
+    private val headers: suspend () -> Map<String, String> = { emptyMap() },
 ) {
     private val base = apiBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
