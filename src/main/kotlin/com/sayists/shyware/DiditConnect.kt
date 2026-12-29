@@ -3,6 +3,7 @@ package com.sayists.shyware
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import org.json.JSONObject
 
 /**
  * Didit once on this phone, for any tenant whose manifest names Didit: the
@@ -37,28 +38,49 @@ class DiditConnect(
     }
 
     val verified: Boolean get() = devices.load(account) != null
-    val verificationPending: Boolean get() = store.get(pendingKey) != null
+    val verificationPending: Boolean get() = pending() != null
     val device: DiditDevice? get() = devices.load(account)
+    /** The open Didit session's page, so the person can finish on another device (one with a camera). */
+    val pendingVerificationUrl: String? get() = pending()?.optString("url")?.ifEmpty { null }
 
-    /** The next step toward this phone's device credential. Call only once signed in. */
-    suspend fun step(): Step = withContext(Dispatchers.IO) {
-        devices.load(account)?.let { return@withContext Step.Ready(it) }
-        val pending = store.get(pendingKey)?.split(":")?.takeIf { it.size == 2 }
-        if (pending == null) {
-            val session = didit.start(secrets.commitment(account))
-            store.put(pendingKey, "${session.sessionId}:${session.userId}")
-            return@withContext Step.Page(session.url, "Finish verifying with Didit, then tap Connect.")
-        }
-        val secret = secrets.secretHex(account) ?: run { store.remove(pendingKey); throw IllegalStateException("Start verification again.") }
+    /** {sessionId, userId, url}; an older "sessionId:userId" entry reads without a url. */
+    private fun pending(): JSONObject? {
+        val raw = store.get(pendingKey) ?: return null
+        return runCatching { JSONObject(raw) }.getOrNull()
+            ?: raw.split(":").takeIf { it.size == 2 }?.let { JSONObject().put("sessionId", it[0]).put("userId", it[1]) }
+    }
+
+    /** Opens a Didit session bound to a secret only this phone holds; returns the page to visit. */
+    suspend fun startVerification(): String = withContext(Dispatchers.IO) {
+        val session = didit.start(secrets.commitment(account))
+        store.put(pendingKey, JSONObject().put("sessionId", session.sessionId).put("userId", session.userId).put("url", session.url).toString())
+        session.url
+    }
+
+    /** After Didit approves, trades the session (once) for this phone's device credential; false while Didit hasn't approved. */
+    suspend fun finishVerification(): Boolean = withContext(Dispatchers.IO) {
+        val p = pending() ?: throw IllegalStateException("Start a verification first.")
+        val secret = secrets.secretHex(account) ?: run { forget(); throw IllegalStateException("Start verification again.") }
         val device = try {
-            gate.enrollDeviceSecret(pending[0], pending[1], secret, idToken())
+            gate.enrollDeviceSecret(p.getString("sessionId"), p.getString("userId"), secret, idToken())
         } catch (e: EnrollmentRefusal) {
-            if (e.status == 403 && e.code == null) return@withContext Step.Waiting("Didit hasn't approved this verification yet. Finish it, then tap Connect.")
-            if (e.code in setOf("declined", "session_used", "commitment_mismatch")) { store.remove(pendingKey); secrets.clear(account) }
+            if (e.status == 403 && e.code == null) return@withContext false
+            if (e.code in setOf("declined", "session_used", "commitment_mismatch")) forget()
             throw e
         }
         devices.save(device, account)
-        store.remove(pendingKey); secrets.clear(account)
-        Step.Ready(device)
+        forget()
+        true
+    }
+
+    /** Drops an open session and its secret (a wipe erases the device credential with the SDK's stores). */
+    fun forget() { store.remove(pendingKey); secrets.clear(account) }
+
+    /** The next step toward this phone's device credential, for a one-button flow. Call only once signed in. */
+    suspend fun step(): Step {
+        device?.let { return Step.Ready(it) }
+        if (!verificationPending) return Step.Page(startVerification(), "Finish verifying with Didit, then tap Connect.")
+        if (!finishVerification()) return Step.Waiting("Didit hasn't approved this verification yet. Finish it, then tap Connect.")
+        return Step.Ready(device!!)
     }
 }
