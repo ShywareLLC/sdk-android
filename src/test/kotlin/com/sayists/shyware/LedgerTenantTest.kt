@@ -25,4 +25,14 @@ class LedgerTenantTest {
     @Test fun thumbprintsOwnChainHasNoTenant() {
         assertNull(manifest("$repo/Consumers/POP-U-LIST/mobile/android/app/src/main/assets/shyconfig.json").ledgerTenant())
     }
+
+    /** Every consumer's shyconfig decodes the way the apps load it (runtime_fallbacks is optional). */
+    @Test fun everyConsumerManifestDecodes() {
+        val configs = File("$repo/Consumers").listFiles()!!.map { File(it, "shyconfig.json") }.filter { it.isFile }
+        for (f in configs) {
+            val c = runCatching { json.decodeFromString<ShyConfig>(f.readText()) }
+                .getOrElse { throw AssertionError("${f.parentFile.name}: ${it.message}") }
+            if (!f.readText().contains("runtime_fallbacks")) assertEquals(RuntimeFallbacks(), c.deployment.runtimeFallbacks)
+        }
+    }
 }

@@ -10,9 +10,10 @@ data class ShyConfig(
     val api: ApiConfig,
     val identity: IdentityConfig,
     val signing: SigningConfig,
-    @SerialName("anon_layer") val anonLayer: AnonLayerConfig,
+    /** Optional in the shyconfig schema, as are signing.required and deployment. */
+    @SerialName("anon_layer") val anonLayer: AnonLayerConfig = AnonLayerConfig(),
     val receipts: ReceiptsConfig? = null,
-    val deployment: DeploymentConfig,
+    val deployment: DeploymentConfig = DeploymentConfig(),
     val wire: WireConfig? = null,
     val custody: CustodyConfig? = null,
     val contracts: ContractsConfig? = null,
@@ -67,7 +68,7 @@ data class IdentityConfig(
 
 @Serializable
 data class SigningConfig(
-    val required: Boolean,
+    val required: Boolean = false,
     val backend: String,
     @SerialName("validator_key_id") val validatorKeyId: String? = null,
     @SerialName("tally_key_id") val tallyKeyId: String? = null,
@@ -75,8 +76,8 @@ data class SigningConfig(
 
 @Serializable
 data class AnonLayerConfig(
-    @SerialName("black_box_required") val blackBoxRequired: Boolean,
-    @SerialName("required_flows") val requiredFlows: List<String>,
+    @SerialName("black_box_required") val blackBoxRequired: Boolean = false,
+    @SerialName("required_flows") val requiredFlows: List<String> = emptyList(),
 )
 
 @Serializable
@@ -94,8 +95,9 @@ data class ReceiptsConfig(
 
 @Serializable
 data class DeploymentConfig(
-    @SerialName("default_posture") val defaultPosture: String,
-    @SerialName("runtime_fallbacks") val runtimeFallbacks: RuntimeFallbacks,
+    @SerialName("default_posture") val defaultPosture: String = "recoverable",
+    /** Optional in the schema; absent = no write-only fallbacks. */
+    @SerialName("runtime_fallbacks") val runtimeFallbacks: RuntimeFallbacks = RuntimeFallbacks(),
     /** Path relative to api.base_url for operator-pushed posture override. Null = disabled. */
     @SerialName("posture_endpoint") val postureEndpoint: String? = null,
     /** Whether users in non-hostile contexts may set their own posture preference. */
