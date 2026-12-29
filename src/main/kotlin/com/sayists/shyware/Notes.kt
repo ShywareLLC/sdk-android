@@ -343,9 +343,12 @@ class NotesClient(
     private val prefix: String = "/api/notes",
     private val http: OkHttpClient = OkHttpClient(),
     private val headers: suspend () -> Map<String, String> = { emptyMap() },
+    writeOnly: suspend () -> Boolean = { false },
 ) {
     private val base = apiBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
+    /** Payments go out through the one submitter: a dispatch of kind "notes". */
+    val submitter = TwoListSubmitter(base + prefix, "notes", http, headers, writeOnly)
 
     /**
      * The person's wire keys from the two halves. enclaveHttp must seal
@@ -403,7 +406,8 @@ class NotesClient(
     /** The tenant's member registry leaves. */
     suspend fun registry(): List<String> = strings(JSONObject(call("/registry")).getJSONArray("leaves"))
     suspend fun issuances(assetId: String): JSONArray = JSONArray(call("/issuances/${id(assetId)}"))
-    suspend fun submit(envelope: JSONObject): JSONObject = JSONObject(call("/submit", envelope))
+    suspend fun submit(envelope: JSONObject): JSONObject =
+        try { submitter.submit(envelope) } catch (e: TwoListRefusal) { throw refusal(e.status, e.body, "HTTP ${e.status}") }
     /** The person's unspent notes of an asset, with the tree they were found in (pass it to [Notes.buildPay]). */
     suspend fun mine(assetId: String, keys: WireKeys): Pair<List<Notes.Owned>, List<String>> {
         val tree = tree(assetId)

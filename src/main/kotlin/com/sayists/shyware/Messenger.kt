@@ -125,9 +125,15 @@ class Messenger(
     private val idToken: suspend () -> String,
     private val headers: suspend () -> Map<String, String>,
     private val http: OkHttpClient = OkHttpClient(),
+    writeOnly: suspend () -> Boolean = { false },
 ) {
     private val gate = gateBase.trimEnd('/')
     private val root = apiBase.trimEnd('/')
+    /** Messages go out through the one submitter: a dispatch of kind "chat" (the ledger routes take no account headers). */
+    val submitter = TwoListSubmitter("$root/ledger", "chat", http, writeOnly = writeOnly)
+    private suspend fun submitEntry(envelope: JSONObject) = try { submitter.submit(envelope) } catch (e: TwoListRefusal) {
+        throw MessengerException(e.status, e.code, e.body.optString("error").ifEmpty { "HTTP ${e.status}" })
+    }
     private val keys = ConcurrentHashMap<String, ByteArray>()
     private val jsonType = "application/json".toMediaType()
     private val idPattern = Regex("^[A-Za-z0-9._:-]{1,128}$")
@@ -214,7 +220,7 @@ class Messenger(
         val scope = MessengerCrypto.scope(tenant, conversationId)
         val payload = MessengerCrypto.seal(convKey, scope, JSONObject().put("text", text).put("from", from.take(80)).put("at", at))
         val env = MessengerCrypto.envelope("submit", tenant, conversationId, device, enrollment, b, payloadJson = payload.toString(), nonceHex = nonce)
-        call("POST", "$root/ledger/submit", env.envelope, auth = false)
+        submitEntry(env.envelope)
         return Sent(env.submissionId, at, if (keep) KeptMessage(env.submissionId, device.seedHex(), enrollment) else null)
     }
 
@@ -222,7 +228,7 @@ class Messenger(
     suspend fun unsend(conversationId: String, kept: KeptMessage) {
         val env = MessengerCrypto.envelope("withdraw", tenant, checkId(conversationId), VoterKey.fromSeedHex(kept.seedHex), kept.enrollment,
             beacon(), oldSubmissionId = kept.submissionId)
-        call("POST", "$root/ledger/submit", env.envelope, auth = false)
+        submitEntry(env.envelope)
     }
 
     /** The conversation's published messages, opened, by the sender's clock. */

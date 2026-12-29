@@ -164,9 +164,12 @@ class OrgClient(
     private val ledgerPrefix: String = "/api/ledger/voting",
     private val http: OkHttpClient = OkHttpClient(),
     private val headers: suspend () -> Map<String, String> = { emptyMap() },
+    writeOnly: suspend () -> Boolean = { false },
 ) {
     private val base = apiBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
+    /** Ballots go out through the one submitter: a dispatch of kind "voting". */
+    val submitter = TwoListSubmitter(base + ledgerPrefix, "voting", http, headers, writeOnly)
 
     private suspend fun call(method: String, path: String, body: JSONObject? = null): String = withContext(Dispatchers.IO) {
         val b = Request.Builder().url(base + path)
@@ -219,7 +222,8 @@ class OrgClient(
         obj("POST", "$prefix/${id(orgId)}/proposals/${id(pollId)}/grant", JSONObject().put("holder_ref", holderRef))
 
     suspend fun beacon(): TenantBallot.Beacon = obj("GET", "$ledgerPrefix/beacon").let { TenantBallot.Beacon(it.getString("hash"), it.optString("height").toLong()) }
-    suspend fun submitBallot(envelope: JSONObject) = obj("POST", "$ledgerPrefix/submit", envelope)
+    suspend fun submitBallot(envelope: JSONObject): JSONObject =
+        try { submitter.submit(envelope) } catch (e: TwoListRefusal) { throw refusal(e.status, e.body, "HTTP ${e.status}") }
     suspend fun recoveryTarget(body: JSONObject) = obj("POST", "$ledgerPrefix/recovery/target", body)
     suspend fun cosignRecovery(approval: JSONObject) = obj("POST", "$ledgerPrefix/recovery/cosign", approval)
 

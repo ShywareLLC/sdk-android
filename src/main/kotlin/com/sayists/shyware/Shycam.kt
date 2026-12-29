@@ -223,9 +223,12 @@ class CamClient(
     private val enroll: suspend (scope: String, devicePubHex: String, streamNonce: String) -> ScopeAttestation,
     private val keys: ScopeKeys,
     private val http: OkHttpClient = OkHttpClient(),
+    writeOnly: suspend () -> Boolean = { false },
 ) {
     private val root = apiBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
+    /** Stream registrations go out through the one submitter: a dispatch of kind "cam". */
+    val submitter = TwoListSubmitter(root, "cam", http, writeOnly = writeOnly)
 
     /** A registered stream: nothing to keep but its id. */
     data class Registered(val streamId: String, val kind: String)
@@ -269,7 +272,10 @@ class CamClient(
         val key = keys.keyFor("$channelId/$streamId")
         val enrollment = enroll("$tenant/cam/$channelId", key.publicKeyHex, streamId)
         val env = ShycamCrypto.registration(tenant, channelId, key, enrollment, beacon, kind, nonce)
-        call("/submit", env.envelope.toString())
+        val out = try { submitter.submit(env.envelope) } catch (e: TwoListRefusal) {
+            throw CamException(e.status, e.body.optString("error").ifEmpty { "HTTP ${e.status}" })
+        }
+        if (!out.optBoolean("ok", true)) throw CamException(422, out.optString("error").ifEmpty { "refused" })
         return Registered(env.submissionId, kind)
     }
 
