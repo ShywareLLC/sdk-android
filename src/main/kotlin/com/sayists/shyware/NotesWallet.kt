@@ -48,9 +48,7 @@ class NotesWallet(
 ) {
     private val api = apiBase.trimEnd('/')
     private val gate = TenantEnrollmentClient(gateBase, http)
-    private val didit = DiditSessionClient(api, http) { authHeaders() }
-    private val secrets = EnrollmentSecrets(store)
-    private val devices = DiditDeviceStore(store)
+    private val didit = DiditConnect(tenant, apiBase, gateBase, store, http, authHeaders, idToken, account)
     private val noteDevice = NotesDeviceStore(store)
     val notes = NotesClient(api, prefix, http = http) { runCatching { authHeaders() }.getOrDefault(emptyMap()) }
     /** Calls to the enclave sealed with Oblivious HTTP (/notes/wire is served only that way). */
@@ -59,7 +57,6 @@ class NotesWallet(
         ohttpKeyConfigsHex.map { h -> h.hexToBytes() ?: throw IllegalArgumentException("bad OHTTP key config") },
         gateBase.trimEnd('/') + "/ohttp",
     )).build()
-    private val pendingKey = "$tenant-didit-pending"
 
     @Volatile private var keys: WireKeys? = null
     /** This phone's leaf was published once and is gone from the registry: it can't send until resumed. */
@@ -75,8 +72,8 @@ class NotesWallet(
         object Connected : Step()
     }
 
-    val verified: Boolean get() = devices.load(account) != null
-    val verificationPending: Boolean get() = store.get(pendingKey) != null
+    val verified: Boolean get() = didit.verified
+    val verificationPending: Boolean get() = didit.verificationPending
     /** The receive address payers paste, once this launch has derived the keys. */
     val address: JSONObject? get() = keys?.let { k -> noteDevice.address(tenant)?.takeIf { it.matches(k) } }
     val addressId: String? get() = address?.let(Notes::addressId)
@@ -85,24 +82,10 @@ class NotesWallet(
 
     /** The next step toward a receive address. Call only once signed in. */
     suspend fun connect(): Step = withContext(Dispatchers.IO) {
-        var device = devices.load(account)
-        if (device == null) {
-            val pending = store.get(pendingKey)?.split(":")?.takeIf { it.size == 2 }
-            if (pending == null) {
-                val session = didit.start(secrets.commitment(account))
-                store.put(pendingKey, "${session.sessionId}:${session.userId}")
-                return@withContext Step.Page(session.url, "Finish verifying with Didit, then tap Connect.")
-            }
-            val secret = secrets.secretHex(account) ?: run { store.remove(pendingKey); throw IllegalStateException("Start verification again.") }
-            device = try {
-                gate.enrollDeviceSecret(pending[0], pending[1], secret, idToken())
-            } catch (e: EnrollmentRefusal) {
-                if (e.status == 403 && e.code == null) return@withContext Step.Waiting("Didit hasn't approved this verification yet. Finish it, then tap Connect.")
-                if (e.code in setOf("declined", "session_used", "commitment_mismatch")) { store.remove(pendingKey); secrets.clear(account) }
-                throw e
-            }
-            devices.save(device, account)
-            store.remove(pendingKey); secrets.clear(account)
+        val device = when (val step = didit.step()) {
+            is DiditConnect.Step.Page -> return@withContext Step.Page(step.url, step.notice)
+            is DiditConnect.Step.Waiting -> return@withContext Step.Waiting(step.notice)
+            is DiditConnect.Step.Ready -> step.device
         }
         val k = keys ?: run {
             val probe = TenantEnrollment.newDeviceKey()
@@ -145,7 +128,7 @@ class NotesWallet(
         return TenantEnrollment.deviceProof(device, probe.publicHex, "$tenant/membership/registry") + mapOf("voter_pub_key" to probe.publicHex)
     }
 
-    private fun device(): DiditDevice = devices.load(account) ?: throw IllegalStateException("Connect first.")
+    private fun device(): DiditDevice = didit.device ?: throw IllegalStateException("Connect first.")
 
     /** Stops this phone sending until it is resumed. Its notes and past payments are unchanged. */
     suspend fun suspendThisDevice() = withContext(Dispatchers.IO) {
