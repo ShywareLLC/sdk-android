@@ -32,6 +32,11 @@ import java.util.Base64
  *   vault.load()   -> the vault, or null (nothing saved yet)
  *   vault.save(v)  -> the new content commitment
  *   vault.erase()  -> drops the vault and withdraws the entry
+ *
+ * The recipient class (recipient = true; the server mounts sealedVault's recipient): each save is
+ * sealed to the recipient's public key from the ledger's key directory (GET recipient), with a copy
+ * under the account's split key so it can re-read what it sent, and a reply key the account
+ * re-derives from the same split key. [replies] opens the recipient's answers. Same bytes as web.
  */
 class SealedVault(
     val tenant: String,
@@ -47,6 +52,8 @@ class SealedVault(
     ohttpKeyConfigsHex: List<String>? = null,
     private val publishTries: Int = 20,
     private val waitMs: Long = 1500,
+    /** The recipient class: entries are sealed to the recipient's key (Informant's desk). */
+    private val recipient: Boolean = false,
 ) {
     val scope = "$tenant/store/$bucket"
     private val root = apiBase.trimEnd('/') + "/api"
@@ -78,7 +85,7 @@ class SealedVault(
     suspend fun save(vault: JSONObject): String = lock.withLock {
         val d = enrolled()
         val previous = if (owns) commitmentOf(ownEntry(d)) else takeOver()
-        val sealed = sealVault(keyOf(), scope, vault)
+        val sealed = sealedFor(vault)
         val ts = now()
         val sig = d.key.sign(sealMessage(domain, tenant, bucket, ts, commitmentOfSealed(sealed), previous))
         val body = JSONObject().put("sealed", sealed).put("device_pub_key", d.key.publicKeyHex)
@@ -99,7 +106,8 @@ class SealedVault(
     suspend fun erase(): Boolean = lock.withLock {
         if (takeOver() == null && !owns) return@withLock false
         val d = enrolled()
-        call("erase", signed("erase"))
+        val tag = if (recipient) replyKeys(keyOf()).tag else null
+        call("erase", signed(if (tag != null) "erase:$tag" else "erase").also { b -> tag?.let { b.put("tag", it) } })
         ownEntry(d)?.let { own ->
             val env = MessengerCrypto.twoListEnvelope("withdraw", scope, bucket, d.key, d.enrollment, beacon(), oldSubmissionId = own.getString("submission_id"))
             submitter.submit(env.envelope)
@@ -107,6 +115,21 @@ class SealedVault(
         }
         owns = false
         true
+    }
+
+    /** One of the recipient's answers, opened on this phone. */
+    data class Reply(val id: String, val text: String, val at: String)
+
+    /** The recipient's answers to this account (recipient class), opened here. */
+    suspend fun replies(): List<Reply> = lock.withLock {
+        check(recipient) { "replies are for the recipient class" }
+        val keys = replyKeys(keyOf())
+        val list = get("$root/$items/replies/${keys.tag}").optJSONArray("replies") ?: JSONArray()
+        (0 until list.length()).mapNotNull { i ->
+            val r = list.getJSONObject(i)
+            val m = unpack(r.optString("sealed"), REPLY_CONTRACT)?.optJSONObject("to")?.let { openMail(keys.keys, replyScope(scope, keys.tag), it) }
+            m?.let { Reply(r.optString("id"), it.getString("text"), it.optString("at").ifEmpty { r.optString("at") }) }
+        }
     }
 
     /** Forgets this run's key (sign-out). */
@@ -120,7 +143,19 @@ class SealedVault(
             post("$root/ledger/wire-half", JSONObject().put("ticket", ticket))
         }).also { sealKey = it }
 
-    private suspend fun opened(out: JSONObject): JSONObject? = out.optString("sealed").ifEmpty { null }?.let { openVault(keyOf(), scope, it) }
+    private suspend fun opened(out: JSONObject): JSONObject? = out.optString("sealed").ifEmpty { null }?.let { sealed ->
+        if (!recipient) return@let openVault(keyOf(), scope, sealed)
+        val self = unpack(sealed, RECIPIENT_CONTRACT)?.optString("self")?.ifEmpty { null }
+            ?: throw SealedVaultException(0, "not_openable", "This entry was not sealed for the recipient")
+        openVault(keyOf(), scope, self)
+    }
+
+    private suspend fun sealedFor(vault: JSONObject): String {
+        if (!recipient) return sealVault(keyOf(), scope, vault)
+        val kemPub = get("$root/$items/recipient").optString("kem_pub")
+        if (!Regex("^[0-9a-f]{2368}$").matches(kemPub)) throw SealedVaultException(404, "no_recipient", "The recipient has no key yet")
+        return sealForRecipient(keyOf(), kemPub, scope, vault)
+    }
 
     private suspend fun token(): String = idToken() ?: throw SealedVaultException(401, "signed_out", "Sign in first.")
 
@@ -241,6 +276,71 @@ class SealedVault(
             val plain = runCatching { c.doFinal(b, 12, b.size - 12) }.getOrElse { throw SealedVaultException(0, "not_openable", "This vault was not sealed under this account's key") }
             return JSONObject(String(plain, Charsets.UTF_8))
         }
+
+        const val RECIPIENT_CONTRACT = "shystore-recipient-v1"
+        const val REPLY_CONTRACT = "shystore-reply-v1"
+        const val MAIL_CONTRACT = "shymail-v1"
+
+        /** An ML-KEM-768 key from its 64-byte seed (d || z), as web mailKeysFromSeed. */
+        class MailKeys(seed: ByteArray) {
+            init { require(seed.size == 64) { "an ML-KEM-768 seed is 64 bytes" } }
+            private val kem = org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters(org.bouncycastle.crypto.params.MLKEMParameters.ml_kem_768, seed)
+            val kemPubHex: String = kem.publicKey.joinToString("") { "%02x".format(it) }
+            fun decapsulate(cipherText: ByteArray): ByteArray = org.bouncycastle.crypto.kems.MLKEMExtractor(kem).extractSecret(cipherText)
+        }
+        class ReplyKeys(val keys: MailKeys, val tag: String)
+
+        private fun sha512(label: String, key: ByteArray) = MessageDigest.getInstance("SHA-512").digest(label.toByteArray(Charsets.UTF_8) + key)
+        private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+        private fun unhex(s: String) = ByteArray(s.length / 2) { s.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
+
+        /** The account's reply key from its split seal key; tag = sha256(its public key). Same as web replyKeys. */
+        fun replyKeys(sealKey: ByteArray): ReplyKeys {
+            val keys = MailKeys(sha512("shyware-store-reply-kem-v1\u0000", sealKey))
+            return ReplyKeys(keys, hex(MessageDigest.getInstance("SHA-256").digest(unhex(keys.kemPubHex))))
+        }
+        fun replyScope(vaultScope: String, tag: String) = "$vaultScope/reply/$tag"
+
+        private fun mailKey(secret: ByteArray, scope: String): javax.crypto.spec.SecretKeySpec {
+            val out = ByteArray(32)
+            org.bouncycastle.crypto.generators.HKDFBytesGenerator(org.bouncycastle.crypto.digests.SHA256Digest()).apply {
+                init(org.bouncycastle.crypto.params.HKDFParameters(secret, ByteArray(0), "shymail-key-v1\u0000$scope".toByteArray(Charsets.UTF_8)))
+            }.generateBytes(out, 0, 32)
+            return javax.crypto.spec.SecretKeySpec(out, "AES")
+        }
+
+        /** web sealMail: a fresh encapsulation to the key, AES-256-GCM under HKDF of the secret, bound to the scope. */
+        fun sealMail(kemPubHex: String, scope: String, message: JSONObject): JSONObject {
+            val sealed = org.bouncycastle.crypto.kems.MLKEMGenerator(java.security.SecureRandom())
+                .generateEncapsulated(org.bouncycastle.crypto.params.MLKEMPublicKeyParameters(org.bouncycastle.crypto.params.MLKEMParameters.ml_kem_768, unhex(kemPubHex)))
+            val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+            val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, mailKey(sealed.secret, scope), javax.crypto.spec.GCMParameterSpec(128, iv))
+            c.updateAAD(scope.toByteArray(Charsets.UTF_8))
+            val ct = c.doFinal(message.toString().toByteArray(Charsets.UTF_8))
+            return JSONObject().put("v", MAIL_CONTRACT).put("kem_ct", b64(sealed.encapsulation)).put("iv", b64(iv)).put("ct", b64(ct))
+        }
+
+        /** web openMail: the message, or null when it isn't for these keys. */
+        fun openMail(keys: MailKeys, scope: String, payload: JSONObject): JSONObject? = runCatching {
+            if (payload.optString("v") != MAIL_CONTRACT) return null
+            val d = Base64.getDecoder()
+            val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(javax.crypto.Cipher.DECRYPT_MODE, mailKey(keys.decapsulate(d.decode(payload.getString("kem_ct"))), scope),
+                javax.crypto.spec.GCMParameterSpec(128, d.decode(payload.getString("iv"))))
+            c.updateAAD(scope.toByteArray(Charsets.UTF_8))
+            JSONObject(String(c.doFinal(d.decode(payload.getString("ct"))), Charsets.UTF_8)).takeIf { it.opt("text") is String }
+        }.getOrNull()
+
+        /** web sealForRecipient: sealed to the recipient, a copy under the account's split key, and the reply key inside. */
+        fun sealForRecipient(sealKey: ByteArray, recipientKemPubHex: String, scope: String, entry: JSONObject): String {
+            val message = JSONObject(entry.toString()).put("text", entry.optString("text")).put("reply_kem_pub", replyKeys(sealKey).keys.kemPubHex)
+            val packed = JSONObject().put("v", RECIPIENT_CONTRACT).put("to", sealMail(recipientKemPubHex, scope, message)).put("self", sealVault(sealKey, scope, entry))
+            return b64(packed.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        private fun unpack(b64: String, v: String): JSONObject? =
+            runCatching { JSONObject(String(Base64.getDecoder().decode(b64), Charsets.UTF_8)) }.getOrNull()?.takeIf { it.optString("v") == v }
 
         /** sealedVault.keyMessage: what the key signs to open or erase. */
         fun keyMessage(domain: String, op: String, tenant: String, bucket: String, timestamp: Long) = "$domain-vault-$op-v1:$tenant:$bucket:$timestamp"
