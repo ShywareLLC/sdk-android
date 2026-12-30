@@ -282,4 +282,3 @@ data class VoteRecord(
     val choices: List<String>,
 )
 
-typealias KeyboxClient = StoreClient
