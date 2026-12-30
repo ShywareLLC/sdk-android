@@ -49,7 +49,7 @@ class ReconciledReadTest {
     )
 
     private fun enrolled() = MemorySecretStore().apply {
-        put("device-secret:seda-haqq:u1", """{"device_id":"d1","secret_hex":"${"00".repeat(32)}","identity_key_hex":"${"11".repeat(32)}"}""")
+        DiditDeviceStore(this).save(DiditDevice("seda-haqq:u1", "d1", "00".repeat(32), "11".repeat(32)), "seda-haqq:u1")
     }
 
     @Test fun findsTheBallotThroughTheRAWithoutKeepingAKey() = runBlocking {
@@ -65,7 +65,7 @@ class ReconciledReadTest {
         val message = VoterClient.reconcileReadMessage("seda-haqq/voting/p1", "ee".repeat(32), read.getLong("timestamp"))
         assertTrue(mldsaVerifies(read.getString("voter_pub_key"), message, read.getString("device_sig")))
         // Nothing but the device credential is stored: no key that finds the ballot.
-        assertEquals(setOf("device-secret:seda-haqq:u1"), store.keys())
+        assertEquals(setOf("didit-device:seda-haqq:u1"), store.keys())
     }
 
     @Test fun noLiveBallotIsNull() = runBlocking {

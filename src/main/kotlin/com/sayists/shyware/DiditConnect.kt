@@ -21,12 +21,21 @@ class DiditConnect(
     private val authHeaders: suspend () -> Map<String, String>,
     private val idToken: suspend () -> String,
     private val account: String = "holder",
+    /** The enclave's OHTTP pins (shyconfig identity.attestation_service_ohttp_key_configs_hex); the shared enclave's by default. */
+    ohttpKeyConfigsHex: List<String>? = null,
+    /**
+     * Opens the Didit session for a device commitment. Default: the SDK's server route
+     * (`POST <apiBase>/api/identity/didit-session`); a consumer with its own route passes it here.
+     */
+    startSession: (suspend (deviceCommitment: String) -> DiditSession)? = null,
 ) {
-    private val gate = TenantEnrollmentClient(gateBase, http)
-    private val didit = DiditSessionClient(apiBase.trimEnd('/'), http) { authHeaders() }
+    private val gate = TenantEnrollmentClient(gateBase, http, ohttpKeyConfigsHex)
+    private val start: suspend (String) -> DiditSession = startSession
+        ?: DiditSessionClient(apiBase.trimEnd('/'), http) { authHeaders() }.let { client -> { commitment -> client.start(commitment) } }
     private val secrets = EnrollmentSecrets(store)
     private val devices = DiditDeviceStore(store)
-    private val pendingKey = "$tenant-didit-pending"
+    // Per account: a session opened by one account is never finished by another on the same phone.
+    private val pendingKey = "$tenant-didit-pending:$account"
 
     sealed class Step {
         /** Open this page (Didit's verification) and ask again when the person returns. */
@@ -52,7 +61,7 @@ class DiditConnect(
 
     /** Opens a Didit session bound to a secret only this phone holds; returns the page to visit. */
     suspend fun startVerification(): String = withContext(Dispatchers.IO) {
-        val session = didit.start(secrets.commitment(account))
+        val session = start(secrets.commitment(account))
         store.put(pendingKey, JSONObject().put("sessionId", session.sessionId).put("userId", session.userId).put("url", session.url).toString())
         session.url
     }

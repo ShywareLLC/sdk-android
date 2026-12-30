@@ -47,16 +47,12 @@ class NotesWallet(
     private val prefix: String = "/api/notes",
 ) {
     private val api = apiBase.trimEnd('/')
-    private val gate = TenantEnrollmentClient(gateBase, http)
+    private val gate = TenantEnrollmentClient(gateBase, http, ohttpKeyConfigsHex)
     private val didit = DiditConnect(tenant, apiBase, gateBase, store, http, authHeaders, idToken, account)
     private val noteDevice = NotesDeviceStore(store)
     val notes = NotesClient(api, prefix, http = http) { runCatching { authHeaders() }.getOrDefault(emptyMap()) }
     /** Calls to the enclave sealed with Oblivious HTTP (/notes/wire is served only that way). */
-    private val sealed = http.newBuilder().addInterceptor(ObliviousHttpInterceptor(
-        setOf(gateBase.substringAfter("://").substringBefore(':').substringBefore('/')),
-        ohttpKeyConfigsHex.map { h -> h.hexToBytes() ?: throw IllegalArgumentException("bad OHTTP key config") },
-        gateBase.trimEnd('/') + "/ohttp",
-    )).build()
+    private val sealed = EnclaveTransport.sealing(http, gateBase, ohttpKeyConfigsHex)
 
     @Volatile private var keys: WireKeys? = null
     /** This phone's leaf was published once and is gone from the registry: it can't send until resumed. */

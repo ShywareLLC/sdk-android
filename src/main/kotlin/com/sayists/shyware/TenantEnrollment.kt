@@ -162,9 +162,15 @@ class DiditSessionClient(
     }
 }
 
-/** The enclave calls for tenant enrollment. `gateBase` is e.g. https://attest.thumbprint.us:8443 */
-class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = OkHttpClient()) {
+/**
+ * The enclave calls, for every config (Thumbprint's voter included). `gateBase` is e.g.
+ * https://attest.thumbprint.us:8443. Every call is sealed with Oblivious HTTP ([EnclaveTransport]):
+ * to `ohttpKeyConfigsHex` when given, to the shared enclave's pins on its host.
+ */
+class TenantEnrollmentClient(gateBase: String, http: OkHttpClient = OkHttpClient(), ohttpKeyConfigsHex: List<String>? = null) {
     private val base = gateBase.trimEnd('/')
+    // Built on first use, so a pin this code can't use fails the call, never the app's start.
+    private val http: OkHttpClient by lazy { EnclaveTransport.sealing(http, gateBase, ohttpKeyConfigsHex) }
 
     /**
      * Trades an approved Didit session, once, for this device's credential. `userId` is e.g. "bigglom:<uid>".
@@ -302,6 +308,29 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
         val (status, out) = postJson(http, base + "/recovery/tenant/authorize", body)
         if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
         return out
+    }
+
+    /** POST /participation-stamp: an "I voted" stamp naming neither account nor ballot; null if not counted. */
+    suspend fun participationStamp(device: DiditDevice, pollId: String): String? {
+        val timestamp = TenantEnrollment.timestamp()
+        val mac = EnclaveClient.mac(device.secretHex, listOf("shyware-participation-stamp-request-v1", device.userId, device.deviceId, pollId, timestamp))
+        val (status, out) = postJson(http, base + "/participation-stamp", mapOf("user_id" to device.userId, "device_id" to device.deviceId,
+            "poll_id" to pollId, "timestamp" to timestamp, "mac" to mac, "identity_key" to device.identityKeyHex))
+        if (status == 404) return null
+        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
+        return out.optString("stamp").ifEmpty { null }
+    }
+
+    /**
+     * POST /device-secret/delegate: a credential under this device's verification for a browser it
+     * approves, ending at `expiresAt` (at most an hour away). Returns the fields to seal to the browser.
+     */
+    suspend fun delegate(device: DiditDevice, expiresAt: String): Map<String, String> {
+        val timestamp = TenantEnrollment.timestamp()
+        val mac = EnclaveClient.mac(device.secretHex, listOf("shyware-device-delegate-request-v1", device.userId, device.deviceId, expiresAt, timestamp))
+        val out = post("/device-secret/delegate", mapOf("user_id" to device.userId, "device_id" to device.deviceId,
+            "identity_key" to device.identityKeyHex, "expires_at" to expiresAt, "timestamp" to timestamp, "mac" to mac))
+        return listOf("device_id", "secret_hex", "identity_key_hex", "expires_at").associateWith { out.getString(it) }
     }
 
     private suspend fun post(path: String, body: Map<String, String>): JSONObject {

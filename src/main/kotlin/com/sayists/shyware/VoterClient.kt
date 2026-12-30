@@ -60,12 +60,6 @@ class VoterClient(
      */
     tenant: String? = null,
     ledger: String? = null,
-    /**
-     * The account's OIDC ID token for device enrollment, required by the enclave when the
-     * tenant's manifest names a sign-in (auth.oidc), e.g. the app's own sign-in idToken(). Null:
-     * none is sent (Thumbprint's own ledger).
-     */
-    private val signInIdToken: (suspend () -> String?)? = null,
 ) {
     /** Explicit arguments win; otherwise the manifest says (ShyConfig.ledgerTenant). */
     private val tenant: String? = tenant ?: manifest.ledgerTenant()?.tenant
@@ -99,7 +93,8 @@ class VoterClient(
     private val secrets = store
     private val relay = (manifest.api.submitBaseUrl ?: manifest.api.baseUrl).trimEnd('/')
     private val enclave = manifest.identity.attestationServiceBaseUrl?.let {
-        EnclaveClient(it, manifest.identity.attestationServiceOhttpKeyConfigHex, http, manifest.identity.attestationServiceOhttpKeyConfigsHex)
+        TenantEnrollmentClient(it, http, manifest.identity.attestationServiceOhttpKeyConfigsHex
+            ?: manifest.identity.attestationServiceOhttpKeyConfigHex?.let { pin -> listOf(pin) })
     }
     private val jsonType = "application/json".toMediaType()
 
@@ -167,22 +162,16 @@ class VoterClient(
 
     fun isEnrolled(): Boolean = device() != null
 
-    /** Enrolls this device after Didit approves a verification started on it. */
-    suspend fun enroll(diditSessionId: String, enrollmentSecretHex: String) {
-        if (device() != null) return
-        val client = enclave ?: throw IllegalStateException("This deployment has no attestation service")
-        val enrolled = client.enrollDeviceSecret(diditSessionId, userId, enrollmentSecretHex, signInIdToken?.invoke())
-        secrets.put(deviceKey(), JSONObject(mapOf("device_id" to enrolled.deviceId, "secret_hex" to enrolled.secretHex, "identity_key_hex" to enrolled.identityKeyHex)).toString())
-        // The member registry (zk polls), registered at the scan; a failure
-        // here is retried by the first zk cast.
-        if (tenant == null) runCatching { ensureMembership() }
+    /**
+     * After [DiditConnect] (account = this voter's userId, the same [SecretStore]) enrolls this phone:
+     * registers its membership (zk polls). A failure here is retried by the first zk cast.
+     */
+    suspend fun verified() {
+        if (device() != null && tenant == null) runCatching { ensureMembership() }
     }
 
-    private fun deviceKey() = "device-secret:$userId"
-
-    private fun device(): EnrolledDevice? = secrets.get(deviceKey())?.let {
-        runCatching { JSONObject(it).run { EnrolledDevice(getString("device_id"), getString("secret_hex"), getString("identity_key_hex")) } }.getOrNull()
-    }
+    // DiditConnect's credential for this account: one enrollment for every config.
+    private fun device(): DiditDevice? = DiditDeviceStore(secrets).load(userId)
 
     // MARK: - Member registry (zk polls; core domain/state/membership.go)
 
@@ -213,9 +202,9 @@ class VoterClient(
         if (commitment in leaves) return true
         val key = VoterKey.random()
         val scope = Membership.registrationScope(commitment)
-        val a = client.attestKey(userId, device, key.publicKeyHex, scope, ledger)
+        val a = client.attestScope(device, key.publicKeyHex, scope, ledger)
         val (hash, height) = beacon()
-        val envelope = Membership.registration(secret, key, ScopeAttestation(a.identityHash, a.signature.toHex(), scope), TenantBallot.Beacon(hash, height))
+        val envelope = Membership.registration(secret, key, ScopeAttestation(a.identityHash, a.signatureHex, scope), TenantBallot.Beacon(hash, height))
         val bytes = envelope.toString().toByteArray()
         postRaw("/membership/register", bytes, attestation?.invoke(bytes))
         return false
@@ -250,8 +239,8 @@ class VoterClient(
     private suspend fun attested(pollId: String, key: VoterKey, data: JSONObject) {
         val client = enclave ?: return
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
-        val a = client.attestKey(userId, device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger)
-        data.put("idv_attestation_sig", Base64.getEncoder().encodeToString(a.signature))
+        val a = client.attestScope(device, key.publicKeyHex, tenant?.let { "$it/voting/$pollId" } ?: pollId, ledger)
+        data.put("idv_attestation_sig", a.signatureBase64)
         data.put("identity_hash", a.identityHash)
     }
 
@@ -334,11 +323,12 @@ class VoterClient(
         val device = device() ?: throw IllegalStateException("This device isn't enrolled; verify your identity on it first")
         val key = keyFor(pollId)
         val scope = tenant?.let { "$it/voting/$pollId" } ?: pollId
-        val (signature, identityHash) = client.attest(userId, device, key.publicKeyHex, scope, ledger)
+        val a = client.attestScope(device, key.publicKeyHex, scope, ledger)
+        val identityHash = a.identityHash
         val timestamp = System.currentTimeMillis() / 1000
         val body = JSONObject()
             .put("poll_id", pollId).put("identity_hash", identityHash).put("voter_pub_key", key.publicKeyHex)
-            .put("idv_attestation_sig", signature.toHex()).put("timestamp", timestamp)
+            .put("idv_attestation_sig", a.signatureHex).put("timestamp", timestamp)
             .put("device_sig", Base64.getEncoder().encodeToString(key.sign(reconcileReadMessage(scope, identityHash, timestamp))))
             .toString().toByteArray()
         return try {
@@ -374,7 +364,7 @@ class VoterClient(
     suspend fun participationStamp(pollId: String): String? {
         val client = enclave ?: return null
         val device = device() ?: return null
-        return client.participationStamp(userId, device, pollId)
+        return client.participationStamp(device, pollId)
     }
 
     private suspend fun submit(kind: String, path: String, body: JSONObject): JSONObject {
@@ -471,7 +461,7 @@ class VoterClient(
         val client = enclave ?: return null
         return runCatching {
             val until = EnclaveClient.timestamp(java.util.Date(System.currentTimeMillis() + BROWSER_DELEGATION_MS))
-            val credential = client.delegate(userId, device, until)
+            val credential = client.delegate(device, until)
             val sealed = if (xwingKey != null) BrowserDelegation.sealV2(xwingKey, sessionId, credential) else BrowserDelegation.seal(browserKey, sessionId, credential)
             sealed to credential.getValue("secret_hex")
         }.getOrNull()
