@@ -103,40 +103,27 @@ class VoterClient(
 
     // MARK: - Cover traffic
 
-    private val headersFor = ConcurrentHashMap<String, String>()
-    private val cover: CoverTrafficAdapter? =
-        if (manifest.deployment.submissionDispatch == "cover_traffic")
-            CoverTrafficAdapter(manifest.deployment.coverTrafficRate ?: 10.0, scope) { bytes -> sendDispatch(bytes) }
-        else null
+    private val coverMode = manifest.deployment.submissionDispatch == "cover_traffic"
+    /**
+     * The one submitter (TwoListSubmitter), with the relay's two kinds. Each dispatch carries the Play
+     * Integrity token computed over its exact padded envelope; decoys carry a same-shaped placeholder
+     * (Play's quota can't attest ten decoys a minute, and the relay discards decoys before checking
+     * anything). The edge proxy, which terminates TLS, could tell the two apart; cover traffic was
+     * never claimed to hide headers. Without cover traffic in the manifest, writes go plain to the
+     * kind's path.
+     */
+    private val submitter = TwoListSubmitter(
+        relay, "cast", http,
+        headers = { idToken()?.let { mapOf("Authorization" to "Bearer $it") } ?: emptyMap() },
+        dispatch = coverMode,
+        paths = mapOf("cast" to "/ballots", "update" to "/ballots/update"),
+        attestation = attestation,
+        onReply = { applyChallenge(it) },
+    )
 
     /** Start on foreground, signed in; stop on background or sign-out. */
-    fun startCoverTraffic() { cover?.start() }
-    fun stopCoverTraffic() { cover?.stop() }
-
-    /**
-     * A real dispatch carries the Play Integrity token computed when it was
-     * queued, over the exact padded envelope the relay hashes. Decoys carry a
-     * same-shaped placeholder: Play's quota can't attest ten decoys a minute,
-     * and the relay discards decoys before checking anything. The edge proxy,
-     * which terminates TLS, could tell the two apart; cover traffic was never
-     * claimed to hide headers.
-     */
-    private suspend fun sendDispatch(bytes: ByteArray): ByteArray {
-        val digest = sha256(bytes)
-        val token = headersFor.remove(digest) ?: placeholderToken(digest)
-        val response = postRaw("/dispatch", bytes, token)
-        val result = JSONObject(String(response))
-        applyChallenge(result)
-        val status = result.optInt("status", 0)
-        val body = result.optJSONObject("body") ?: JSONObject()
-        if (status !in 200..299) throw RelayException(status, body.optString("error", "Dispatch rejected"))
-        return body.toString().toByteArray()
-    }
-
-    private fun placeholderToken(digest: String): String {
-        val filler = ByteArray(PLACEHOLDER_TOKEN_BYTES).also { SecureRandom().nextBytes(it) }
-        return RequestAttestation.headerValue(Base64.getUrlEncoder().withoutPadding().encodeToString(filler), digest)
-    }
+    fun startCoverTraffic() { if (coverMode) submitter.startCoverTraffic(scope, manifest.deployment.coverTrafficRate ?: 10.0) }
+    fun stopCoverTraffic() { submitter.stopCoverTraffic() }
 
     // MARK: - Posture and presence
 
@@ -269,7 +256,7 @@ class VoterClient(
         val (tx, _) = buildCast(pollId, choice)
         val body = JSONObject().put("tx", tx)
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
-        val response = submit("cast", "/ballots", body)
+        val response = submit("cast", body)
         val writeOnly = response.optBoolean("write_only", false)
         // Write-only, as on iOS (VotingClient.voterKey): the device must not
         // keep a key that finds this ballot on the public ledger, or a seized
@@ -298,7 +285,7 @@ class VoterClient(
             .put("voter_sig", Base64.getEncoder().encodeToString(key.sign(BallotSigMessage.update(nonce, pollId, choices))))
         attested(pollId, key, body)
         presenceBody()?.let { body.put("device_presence", JSONObject(it)) }
-        submit("update", "/ballots/update", body)
+        submit("update", body)
     }
 
     /**
@@ -367,19 +354,8 @@ class VoterClient(
         return client.participationStamp(device, pollId)
     }
 
-    private suspend fun submit(kind: String, path: String, body: JSONObject): JSONObject {
-        val response = if (cover != null) {
-            val element: JsonElement = Json.parseToJsonElement(body.toString())
-            val envelope = CoverTrafficAdapter.encode(kind, element)
-            val digest = sha256(envelope)
-            attestation?.let { headersFor[digest] = it(envelope) }
-            try { String(cover.submit(kind, element)) } finally { headersFor.remove(digest) }
-        } else {
-            val bytes = body.toString().toByteArray()
-            String(postRaw(path, bytes, attestation?.invoke(bytes)))
-        }
-        val json = JSONObject(response)
-        applyChallenge(json)
+    private suspend fun submit(kind: String, body: JSONObject): JSONObject {
+        val json = try { submitter.submit(body, kind) } catch (e: TwoListRefusal) { throw RelayException(e.status, e.message ?: "HTTP ${e.status}") }
         json.optString("error").takeIf { it.isNotEmpty() }?.let { throw RelayException(0, it) }
         return json
     }
@@ -501,9 +477,6 @@ class VoterClient(
         runCatching { JSONObject(String(bytes)).optString("error") }.getOrNull()?.takeIf { it.isNotEmpty() } ?: "HTTP $status"
 
     companion object {
-        /** Typical standard Play Integrity token size, for decoy placeholders. */
-        const val PLACEHOLDER_TOKEN_BYTES = 1100
-
         /** A browser's borrowed credential lasts as long as the relay's longest approval (an hour). */
         const val BROWSER_DELEGATION_MS = 60L * 60 * 1000
 

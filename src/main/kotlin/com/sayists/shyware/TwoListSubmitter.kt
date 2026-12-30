@@ -9,6 +9,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
 /** A two-list ledger route's refusal: the HTTP (or dispatch frame) status and the route's {error, code, reason}. */
 class TwoListRefusal(val status: Int, val body: JSONObject) :
@@ -33,7 +37,11 @@ class TwoListRefusal(val status: Int, val body: JSONObject) :
  *                     keeps the linkage, so the entry is recoverable from a
  *                     safe country.
  *
- * Cores: "voting", "store", "chat", "cam", "notes".
+ * Cores: "voting", "store", "chat", "cam", "notes". Thumbprint's relay sends
+ * two kinds through the same submitter ("cast" to /ballots, "update" to
+ * /ballots/update: [paths]), each dispatch request-attested over its exact
+ * bytes ([attestation]; decoys carry a same-shaped placeholder), and reads
+ * its presence challenge off every reply ([onReply]).
  */
 class TwoListSubmitter(
     ledgerBase: String,
@@ -42,27 +50,45 @@ class TwoListSubmitter(
     private val headers: suspend () -> Map<String, String> = { emptyMap() },
     private val writeOnly: suspend () -> Boolean = { false },
     dispatch: Boolean = true,
+    /** Every kind this submitter sends, with the path a plain submit takes. Default: [core] to /submit. */
+    paths: Map<String, String> = emptyMap(),
+    /** Request attestation (Play Integrity) over the exact bytes sent, as an X-Attest-Token value. */
+    private val attestation: (suspend (ByteArray) -> String)? = null,
+    /** Sees every reply body, framed or plain. */
+    private val onReply: (JSONObject) -> Unit = {},
 ) {
     private val root = ledgerBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
     private val octets = "application/octet-stream".toMediaType()
+    private val paths: Map<String, String> = paths.ifEmpty { mapOf(core to "/submit") }
+    private val kinds: Set<String> = this.paths.keys
     @Volatile private var dispatchRoute = dispatch
     @Volatile private var cover: CoverTrafficAdapter? = null
+    // Tokens for real writes queued behind cover traffic, by the SHA-256 of their padded envelope.
+    private val tokens = ConcurrentHashMap<String, String>()
 
-    init { require(Regex("^[a-z][a-z0-9_-]{0,31}$").matches(core) && core != "dummy") { "Invalid core" } }
+    init {
+        require((kinds + core).all { Regex("^[a-z][a-z0-9_-]{0,31}$").matches(it) && it != "dummy" }) { "Invalid core" }
+        require(core in kinds) { "The core must be one of the kinds" }
+    }
 
     private suspend fun headersFor(extra: Map<String, String>): Map<String, String> =
         extra + headers() + (if (writeOnly()) mapOf("X-Shyware-Posture" to "write_only") else emptyMap())
 
+    private fun attestHeaders(token: String?): Map<String, String> =
+        if (token == null) emptyMap() else mapOf("X-Attest-Platform" to RequestAttestation.PLATFORM, "X-Attest-Token" to token)
+
     private suspend fun call(path: String, body: JSONObject? = null): JSONObject {
-        val h = headersFor(emptyMap())
+        val bytes = body?.toString()?.toByteArray(Charsets.UTF_8)
+        val h = headersFor(attestHeaders(bytes?.let { b -> attestation?.invoke(b) }))
         return withContext(Dispatchers.IO) {
             val b = Request.Builder().url(root + path)
             h.forEach { (k, v) -> b.header(k, v) }
-            if (body != null) b.post(body.toString().toRequestBody(jsonType)) else b.get()
+            if (bytes != null) b.post(bytes.toRequestBody(jsonType)) else b.get()
             http.newCall(b.build()).execute().use { r ->
                 val text = r.body?.string().orEmpty()
                 val out = runCatching { JSONObject(text) }.getOrNull() ?: JSONObject()
+                onReply(out)
                 if (!r.isSuccessful) throw TwoListRefusal(r.code, out)
                 out
             }
@@ -70,15 +96,15 @@ class TwoListSubmitter(
     }
 
     /** One dispatch on the wire: the frame {status, body}, or null when this server has no dispatch route. */
-    private suspend fun sendDispatch(bytes: ByteArray): JSONObject? {
-        val h = headersFor(mapOf("Content-Type" to "application/octet-stream"))
+    private suspend fun sendDispatch(bytes: ByteArray, token: String?): JSONObject? {
+        val h = headersFor(mapOf("Content-Type" to "application/octet-stream") + attestHeaders(token))
         return withContext(Dispatchers.IO) {
             val b = Request.Builder().url("$root/dispatch").post(bytes.toRequestBody(octets))
             h.forEach { (k, v) -> b.header(k, v) }
             http.newCall(b.build()).execute().use { r ->
                 if (r.code in setOf(404, 405, 415)) return@use null
                 val frame = runCatching { JSONObject(r.body?.string().orEmpty()) }.getOrNull()
-                frame?.takeIf { it.opt("status") is Number }
+                frame?.takeIf { it.opt("status") is Number }?.also(onReply)
             }
         }
     }
@@ -86,20 +112,34 @@ class TwoListSubmitter(
     private fun unwrap(frame: JSONObject?): JSONObject {
         val status = (frame?.opt("status") as? Number)?.toInt() ?: throw TwoListRefusal(502, JSONObject().put("error", "Not a dispatch reply"))
         val body = frame.optJSONObject("body") ?: JSONObject()
+        onReply(body)
         if (status >= 300) throw TwoListRefusal(status, body)
         return body
     }
 
     private fun element(envelope: JSONObject) = Json.parseToJsonElement(envelope.toString())
 
-    suspend fun submit(envelope: JSONObject): JSONObject {
-        cover?.let { return unwrap(JSONObject(String(it.submit(core, element(envelope)), Charsets.UTF_8))) }
+    /** A decoy's token: the same shape as a real one, bound to nothing (the relay drops decoys unchecked). */
+    private fun placeholder(digest: String): String {
+        val filler = ByteArray(PLACEHOLDER_TOKEN_BYTES).also { SecureRandom().nextBytes(it) }
+        return RequestAttestation.headerValue(Base64.getUrlEncoder().withoutPadding().encodeToString(filler), digest)
+    }
+
+    suspend fun submit(envelope: JSONObject, kind: String = core): JSONObject {
+        val path = paths[kind] ?: throw IllegalArgumentException("Invalid dispatch kind")
+        cover?.let { c ->
+            val bytes = CoverTrafficAdapter.encode(kind, element(envelope), kinds)
+            val digest = sha256(bytes)
+            attestation?.let { tokens[digest] = it(bytes) }
+            return try { unwrap(JSONObject(String(c.submit(kind, element(envelope)), Charsets.UTF_8))) } finally { tokens.remove(digest) }
+        }
         if (dispatchRoute) {
-            val frame = sendDispatch(CoverTrafficAdapter.encode(core, element(envelope), setOf(core)))
+            val bytes = CoverTrafficAdapter.encode(kind, element(envelope), kinds)
+            val frame = sendDispatch(bytes, attestation?.invoke(bytes))
             if (frame != null) return unwrap(frame)
             dispatchRoute = false // an older server: plain submits from now on
         }
-        return call("/submit", envelope)
+        return call(path, envelope)
     }
 
     suspend fun beacon(): JSONObject = call("/beacon")
@@ -108,11 +148,19 @@ class TwoListSubmitter(
     /** Starts cover traffic in a foreground session scope: one dispatch per slot (a real write, or a dummy). */
     fun startCoverTraffic(scope: CoroutineScope, ratePerMinute: Double = 6.0) = synchronized(this) {
         if (cover != null) return@synchronized
-        cover = CoverTrafficAdapter(ratePerMinute, scope, setOf(core)) { bytes ->
-            val frame = sendDispatch(bytes) ?: throw TwoListRefusal(404, JSONObject().put("error", "This server has no dispatch route"))
+        cover = CoverTrafficAdapter(ratePerMinute, scope, kinds) { bytes ->
+            val digest = sha256(bytes)
+            val token = tokens.remove(digest) ?: attestation?.let { placeholder(digest) }
+            val frame = sendDispatch(bytes, token) ?: throw TwoListRefusal(404, JSONObject().put("error", "This server has no dispatch route"))
             frame.toString().toByteArray(Charsets.UTF_8)
         }.also { it.start() }
     }
 
     fun stopCoverTraffic() = synchronized(this) { cover?.stop(); cover = null }
+
+    companion object {
+        /** Typical standard Play Integrity token size, for decoy placeholders. */
+        const val PLACEHOLDER_TOKEN_BYTES = 1100
+        private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
+    }
 }
