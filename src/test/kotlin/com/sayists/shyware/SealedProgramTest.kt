@@ -19,6 +19,12 @@ class SealedProgramTest {
         assertEquals("159e7a4149ad69f5ff72a51122611a3c952ca5ab696314094d8b1ad5cd1e3830", hex(m))
     }
 
+    @Test fun bookTermsMatchTheServer() {
+        val m = SealedProgram.termsMessage("book", "book-com", "e1", "d".repeat(64),
+            mapOf("choice" to "home:back", "odds_x100" to 250, "stake_cents" to 1200L, "funding_ref" to null))
+        assertEquals("f1eb3cf91ff0dd8b1623d447c4655c20759a909f48f21ce4c197610d1554aa9b", hex(m))
+    }
+
     @Test fun mineMessageIsTheServers() {
         assertEquals("yard-mine-v1:shylots-yard:l1:1700000000", SealedProgram.mineMessage("yard", "shylots-yard", "l1", 1700000000))
     }

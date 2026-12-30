@@ -19,6 +19,10 @@ import java.util.Base64
  * reconciling authority. A config declares only its domain ("vau", "yard"),
  * its route noun ("contracts", "lots") and its terms fields.
  *
+ * `sealed = false` is the server's public mode (Book's order book): the ballot's
+ * choice is in the clear on the chain and the terms are checked against it, so
+ * no salt is sent.
+ *
  * No sign-in header goes with terms or reads: the ballot key authorizes them.
  */
 class SealedProgram(
@@ -28,6 +32,7 @@ class SealedProgram(
     private val apiBase: String,
     val wallet: BallotWallet,
     private val http: OkHttpClient,
+    private val sealed: Boolean = true,
 ) {
     class Refused(message: String, val status: Int, val code: String?) : Exception(message)
 
@@ -39,11 +44,12 @@ class SealedProgram(
      */
     suspend fun commit(itemId: String, choice: String, terms: Map<String, Any?>): JSONObject {
         if (!wallet.didit.verified) throw IllegalStateException("Verify with Didit on this phone first.")
-        val (ballot, _) = wallet.cast(itemId, listOf(choice), sealed = true)
+        val (ballot, _) = wallet.cast(itemId, listOf(choice), sealed = sealed)
         if (!wallet.released(itemId, ballot.submissionId)) throw IllegalStateException("The ledger hasn't published it yet. Try again shortly.")
         val key = wallet.key(itemId)
         val sig = key.sign(termsMessage(domain, tenant, itemId, ballot.submissionId, terms))
-        val body = JSONObject().put("voter_pub_key", key.publicKeyHex).put("ballot_id", ballot.submissionId).put("salt", ballot.sealed!!.salt)
+        val body = JSONObject().put("voter_pub_key", key.publicKeyHex).put("ballot_id", ballot.submissionId)
+        if (sealed) body.put("salt", ballot.sealed!!.salt)
         for ((k, v) in terms) body.put(k, v ?: JSONObject.NULL)
         body.put("signature", Base64.getEncoder().encodeToString(sig))
         return post("/api/$items/${enc(itemId)}/terms", body)
