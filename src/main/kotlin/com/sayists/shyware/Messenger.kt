@@ -73,18 +73,30 @@ object MessengerCrypto {
 
     data class Envelope(val envelope: JSONObject, val submissionId: String)
 
-    /** One two-list write: op "submit" (with payloadJson) or "withdraw" (with oldSubmissionId). */
+    /** One chat write: op "submit" (with payloadJson) or "withdraw" (with oldSubmissionId). */
     fun envelope(op: String, tenant: String, conversationId: String, key: VoterKey, enrollment: ScopeAttestation,
                  beacon: TenantBallot.Beacon, payloadJson: String? = null, oldSubmissionId: String? = null,
                  nonceHex: String = ByteArray(32).also { rng.nextBytes(it) }.toHex()): Envelope {
         require(op == "submit" || op == "withdraw") { "op must be submit or withdraw" }
-        require(op == "submit" == (payloadJson != null)) { "submit carries a payload, withdraw none" }
-        require(op == "submit" || oldSubmissionId?.matches(Regex("^[0-9a-f]{64}$")) == true) { "withdraw needs oldSubmissionId" }
+        return twoListEnvelope(op, scope(tenant, conversationId), conversationId, key, enrollment, beacon, payloadJson, oldSubmissionId, nonceHex)
+    }
+
+    /**
+     * One write to any two-list core (web twoListClient buildEnvelope): op "submit" (payloadJson),
+     * "replace" (payloadJson + oldSubmissionId) or "withdraw" (oldSubmissionId). scope is
+     * "<tenant>/<core>/<scopingId>".
+     */
+    fun twoListEnvelope(op: String, scope: String, scopingId: String, key: VoterKey, enrollment: ScopeAttestation,
+                        beacon: TenantBallot.Beacon, payloadJson: String? = null, oldSubmissionId: String? = null,
+                        nonceHex: String = ByteArray(32).also { rng.nextBytes(it) }.toHex()): Envelope {
+        require(op == "submit" || op == "replace" || op == "withdraw") { "op must be submit, replace or withdraw" }
+        require((op == "withdraw") == (payloadJson == null)) { "submit and replace carry a payload, withdraw none" }
+        require(op == "submit" || oldSubmissionId?.matches(Regex("^[0-9a-f]{64}$")) == true) { "$op needs oldSubmissionId" }
         val nonce = nonceHex
         val beaconHash = beacon.hash.lowercase()
-        val sig = key.sign(deviceMessage(op, nonce, scope(tenant, conversationId), payloadJson).toByteArray())
+        val sig = key.sign(deviceMessage(op, nonce, scope, payloadJson).toByteArray())
         val data = JSONObject()
-            .put("scoping_id", conversationId)
+            .put("scoping_id", scopingId)
             .put("device_pub_key", key.publicKeyHex)
             .put("identity_hash", enrollment.identityHash)
             .put("idv_attestation_sig", enrollment.signatureHex)
@@ -93,7 +105,7 @@ object MessengerCrypto {
             .put("beacon_block_height", beacon.height)
             .put("device_sig", Base64.getEncoder().encodeToString(sig))
         payloadJson?.let { data.put("payload_json", it) }
-        oldSubmissionId?.let { data.put("old_submission_id", it) }
+        if (op != "submit") data.put("old_submission_id", oldSubmissionId)
         return Envelope(JSONObject().put("op", op).put("data", data), TenantBallot.submissionId(beaconHash, nonce))
     }
 }

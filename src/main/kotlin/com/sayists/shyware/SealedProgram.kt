@@ -6,6 +6,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.util.Base64
@@ -113,14 +114,27 @@ class SealedProgram(
         }
 
         /** ballotRules.canonical of flat terms: sorted keys; strings, whole numbers, booleans, null. */
-        fun canonical(terms: Map<String, Any?>): String = terms.keys.sorted().joinToString(",", "{", "}") { k ->
-            jsString(k) + ":" + when (val v = terms[k]) {
-                null -> "null"
-                is String -> jsString(v)
-                is Int, is Long -> v.toString()
-                is Boolean -> v.toString()
-                else -> throw IllegalArgumentException("terms hold strings, whole numbers, booleans or null")
-            }
+        fun canonical(terms: Map<String, Any?>): String {
+            require(terms.values.all { it == null || it is String || it is Int || it is Long || it is Boolean }) { "terms hold strings, whole numbers, booleans or null" }
+            return canonicalValue(terms)
+        }
+
+        /**
+         * ballotRules.canonical of any JSON value: objects with keys sorted as JavaScript sorts them
+         * (UTF-16 code units, which is String's order), arrays in order, strings as JSON.stringify
+         * writes them, whole numbers, booleans and null. Maps, lists, JSONObject and JSONArray.
+         */
+        fun canonicalValue(value: Any?): String = when (value) {
+            null, JSONObject.NULL -> "null"
+            is String -> jsString(value)
+            is Int, is Long, is Short, is Byte -> value.toString()
+            is Boolean -> value.toString()
+            is JSONObject -> canonicalValue(value.keys().asSequence().associateWith { value.opt(it) })
+            is JSONArray -> canonicalValue((0 until value.length()).map { value.opt(it) })
+            is Map<*, *> -> value.keys.map { requireNotNull(it as? String) { "object keys are strings" } }.sorted()
+                .joinToString(",", "{", "}") { k -> jsString(k) + ":" + canonicalValue(value[k]) }
+            is List<*> -> value.joinToString(",", "[", "]") { canonicalValue(it) }
+            else -> throw IllegalArgumentException("canonical JSON holds objects, arrays, strings, whole numbers, booleans or null")
         }
 
         /** sealedProgram.termsMessage: what the ballot key signs to hand over its terms. */

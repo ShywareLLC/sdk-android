@@ -291,6 +291,19 @@ class TenantEnrollmentClient(gateBase: String, private val http: OkHttpClient = 
         return out
     }
 
+    /**
+     * The same approval for a two-list core (store, chat, cam) on a sign-in tenant, proven with the
+     * account's ID token (web twoListClient recoverAndReplace). `data` is the replace or withdraw
+     * envelope's data; the approval binds that exact write. Returns the approval for the RA's co-sign.
+     */
+    suspend fun authorizeTwoListRecovery(idToken: String, ledger: String, scope: String, op: String, devicePubHex: String, data: JSONObject): JSONObject {
+        require(op == "replace" || op == "withdraw") { "recovery replaces or withdraws" }
+        val body: Map<String, Any> = mapOf("ledger" to ledger, "scope" to scope, "op" to op, "voter_pub_key" to devicePubHex, "data" to data, "id_token" to idToken)
+        val (status, out) = postJson(http, base + "/recovery/tenant/authorize", body)
+        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
+        return out
+    }
+
     private suspend fun post(path: String, body: Map<String, String>): JSONObject {
         val (status, out) = postJson(http, base + path, body)
         if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
