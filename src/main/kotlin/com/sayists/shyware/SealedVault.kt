@@ -23,8 +23,10 @@ import java.util.Base64
  * sign-in (POST /enroll/oidc). A key that holds no entry yet takes the account's entry over through
  * the shared recovery (the RA names it by id only, the enclave approves from the ID token, the RA
  * co-signs), keeping the commitment it names, and then opens the vault. Every save seals the vault
- * on the server and replaces the entry with the new commitment. The ledger sees a commitment,
- * never the vault, the account or the key's owner.
+ * on the phone under the store's default sealer, a key split between the enclave and the server's
+ * RA ([SplitKey], scope "<tenant>/store/<bucket>/seal"; fetched after sign-in, kept in memory), so
+ * neither alone reads a vault; the server keeps the ciphertext and the entry names its commitment.
+ * The ledger sees a commitment, never the vault, the account or the key's owner.
  *
  *   val vault = SealedVault("shybrowser-demo", "vault-1", "browser", "https://search.theoretical.click", idToken = { auth.idToken() })
  *   vault.load()   -> the vault, or null (nothing saved yet)
@@ -41,12 +43,17 @@ class SealedVault(
     gateBase: String = "https://attest.thumbprint.us:8443",
     private val ledger: String = "community",
     private val http: OkHttpClient = OkHttpClient(),
+    /** The enclave's pinned OHTTP key configurations (default: the shared enclave's). */
+    ohttpKeyConfigsHex: List<String>? = null,
     private val publishTries: Int = 20,
     private val waitMs: Long = 1500,
 ) {
     val scope = "$tenant/store/$bucket"
     private val root = apiBase.trimEnd('/') + "/api"
-    private val enclave = TenantEnrollmentClient(gateBase, http)
+    private val enclave = TenantEnrollmentClient(gateBase, http, ohttpKeyConfigsHex)
+    private val gate = gateBase
+    private val enclaveHttp by lazy { EnclaveTransport.sealing(http, gateBase, ohttpKeyConfigsHex) }
+    private var sealKey: ByteArray? = null
     private val submitter = TwoListSubmitter("$root/ledger", "store", http)
     private val lock = Mutex()
     private val jsonType = "application/json".toMediaType()
@@ -58,12 +65,12 @@ class SealedVault(
     /** The account's vault, or null when it has saved nothing yet. */
     suspend fun load(): JSONObject? = lock.withLock {
         takeOver() ?: return@withLock null
-        call("open", signed("open")).optJSONObject("vault")
+        opened(call("open", signed("open")))
     }
 
     /** The vault this run's key owns now, without taking anything over (null: this key holds no entry). */
     suspend fun peek(): JSONObject? = lock.withLock {
-        try { call("open", signed("open")).optJSONObject("vault") }
+        try { opened(call("open", signed("open"))) }
         catch (e: SealedVaultException) { if (e.code == "no_entry") null else throw e }
     }
 
@@ -71,9 +78,10 @@ class SealedVault(
     suspend fun save(vault: JSONObject): String = lock.withLock {
         val d = enrolled()
         val previous = if (owns) commitmentOf(ownEntry(d)) else takeOver()
+        val sealed = sealVault(keyOf(), scope, vault)
         val ts = now()
-        val sig = d.key.sign(sealMessage(domain, tenant, bucket, ts, vault, previous))
-        val body = JSONObject().put("vault", vault).put("device_pub_key", d.key.publicKeyHex)
+        val sig = d.key.sign(sealMessage(domain, tenant, bucket, ts, commitmentOfSealed(sealed), previous))
+        val body = JSONObject().put("sealed", sealed).put("device_pub_key", d.key.publicKeyHex)
             .put("identity_hash", d.enrollment.identityHash).put("idv_attestation_sig", d.enrollment.signatureHex)
             .put("timestamp", ts).put("signature", b64(sig))
         previous?.let { body.put("replaces", it) }
@@ -102,9 +110,17 @@ class SealedVault(
     }
 
     /** Forgets this run's key (sign-out). */
-    suspend fun forget() = lock.withLock { device = null; owns = false }
+    suspend fun forget() = lock.withLock { device = null; owns = false; sealKey = null }
 
     // -- internals --
+
+    /** The account's seal key from the enclave's half and the RA's. */
+    private suspend fun keyOf(): ByteArray = sealKey ?: SplitKey.keyFromHalves(SplitKey.STORE_SEAL_LABEL,
+        SplitKey.fetchHalves(enclaveHttp, gate, ledger, tenant, SplitKey.storeSealScope(tenant, bucket), mapOf("id_token" to token())) { ticket ->
+            post("$root/ledger/wire-half", JSONObject().put("ticket", ticket))
+        }).also { sealKey = it }
+
+    private suspend fun opened(out: JSONObject): JSONObject? = out.optString("sealed").ifEmpty { null }?.let { openVault(keyOf(), scope, it) }
 
     private suspend fun token(): String = idToken() ?: throw SealedVaultException(401, "signed_out", "Sign in first.")
 
@@ -200,9 +216,31 @@ class SealedVault(
             return p?.optString("content_commitment")?.takeIf { Regex("^[0-9a-f]{64}$").matches(it) }
         }
 
-        /** sealedVault.sealMessage: SHA-256 of the seal statement, which the key signs. */
-        fun sealMessage(domain: String, tenant: String, bucket: String, timestamp: Long, vault: JSONObject, replaces: String?): ByteArray =
-            sha256("$domain-vault-seal-v1\u0000$tenant\u0000$bucket\u0000$timestamp\u0000${replaces ?: ""}\u0000${SealedProgram.canonicalValue(vault)}")
+        /** sealedVault.sealMessage: SHA-256 of the seal statement (it names the sealed vault's commitment), which the key signs. */
+        fun sealMessage(domain: String, tenant: String, bucket: String, timestamp: Long, commitment: String, replaces: String?): ByteArray =
+            sha256("$domain-vault-seal-v2\u0000$tenant\u0000$bucket\u0000$timestamp\u0000${replaces ?: ""}\u0000$commitment")
+
+        /** sealedVault.commitmentOfSealed: sha256 of the sealed text, the commitment the entry names. */
+        fun commitmentOfSealed(sealed: String): String = sha256(sealed).joinToString("") { "%02x".format(it) }
+
+        /** AES-256-GCM under the seal key: base64(iv(12) || ciphertext || tag), bound to the vault's scope (web sealVault). */
+        fun sealVault(key: ByteArray, scope: String, vault: JSONObject): String {
+            val iv = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+            val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"), javax.crypto.spec.GCMParameterSpec(128, iv))
+            c.updateAAD("vault:$scope".toByteArray())
+            return b64(iv + c.doFinal(SealedProgram.canonicalValue(vault).toByteArray(Charsets.UTF_8)))
+        }
+
+        fun openVault(key: ByteArray, scope: String, sealed: String): JSONObject {
+            val b = Base64.getDecoder().decode(sealed)
+            if (b.size < 28) throw SealedVaultException(0, "not_openable", "not a sealed vault")
+            val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(javax.crypto.Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"), javax.crypto.spec.GCMParameterSpec(128, b, 0, 12))
+            c.updateAAD("vault:$scope".toByteArray())
+            val plain = runCatching { c.doFinal(b, 12, b.size - 12) }.getOrElse { throw SealedVaultException(0, "not_openable", "This vault was not sealed under this account's key") }
+            return JSONObject(String(plain, Charsets.UTF_8))
+        }
 
         /** sealedVault.keyMessage: what the key signs to open or erase. */
         fun keyMessage(domain: String, op: String, tenant: String, bucket: String, timestamp: Long) = "$domain-vault-$op-v1:$tenant:$bucket:$timestamp"

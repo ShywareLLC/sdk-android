@@ -316,21 +316,6 @@ object Notes {
         val (spend, total) = pick(mine, amount)
         return spend to listOf(payTo(changeAddress, total - amount))
     }
-
-    internal const val RA_SEAL = "shynotes-wire-ra-seal-v1\u0000"
-    internal fun raAad(tenant: String, person: String) = "shynotes-wire-ra-half-v1\u0000$tenant\u0000$person".toByteArray()
-
-    /** Opens the RA's half sealed to a one-time ML-KEM-768 key (64-byte seed). */
-    internal fun openRaHalf(sealed: JSONObject, oneTimeSeed: ByteArray, tenant: String, person: String): String {
-        val dec = Base64.getDecoder()
-        val ct = dec.decode(sealed.optString("kem_ct")); val iv = dec.decode(sealed.optString("iv")); val box = dec.decode(sealed.optString("ct"))
-        require(ct.size == KEM_CIPHERTEXT_BYTES && iv.size == 12 && box.size == 48) { "unexpected RA response" }
-        val ss = MLKEMExtractor(MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, oneTimeSeed)).extractSecret(ct)
-        val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(javax.crypto.Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(sha256(RA_SEAL.toByteArray() + ss), "AES"), javax.crypto.spec.GCMParameterSpec(128, iv))
-        c.updateAAD(raAad(tenant, person))
-        return runCatching { c.doFinal(box) }.getOrElse { throw IllegalStateException("the RA's half didn't open: not sealed to this device") }.toHex()
-    }
 }
 
 /**
@@ -354,20 +339,13 @@ class NotesClient(
     /**
      * The person's wire keys from the two halves. enclaveHttp must seal
      * gateBase's requests with Oblivious HTTP ([ObliviousHttpInterceptor]):
-     * the enclave serves /notes/wire only that way. proof: the tenant's
+     * the enclave serves /split-key only that way. proof: the tenant's
      * identity source for "<tenant>/notes/wire" (id_token on sign-in tenants,
      * a Didit device proof on Didit tenants).
      */
     suspend fun fetchWireKey(gateBase: String, ledger: String, tenant: String, proof: Map<String, Any>, enclaveHttp: OkHttpClient): WireKeys {
-        val seed = ByteArray(64).also { SecureRandom().nextBytes(it) }
-        val kemPub = MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, seed).publicKey.toHex()
-        val (status, out) = postJson(enclaveHttp, gateBase.trimEnd('/') + "/notes/wire", proof + mapOf("ledger" to ledger, "tenant" to tenant, "kem_pub" to kemPub))
-        if (status !in 200..299) throw refusal(status, out, "Enclave HTTP $status")
-        val half = out.optString("half"); val ticket = out.optJSONObject("ticket") ?: JSONObject()
-        if (half.hexToBytes()?.size != 32 || ticket.optString("tenant") != tenant || ticket.optString("kem_pub") != kemPub || ticket.optString("person").hexToBytes()?.size != 32)
-            throw EnrollmentRefusal(status, null, "unexpected wire key response")
-        val sealed = JSONObject(call("/wire-half", JSONObject().put("ticket", ticket)))
-        return WireKeys(Notes.wireKeyFromHalves(half, Notes.openRaHalf(sealed, seed, tenant, ticket.getString("person"))))
+        val halves = SplitKey.fetchHalves(enclaveHttp, gateBase, ledger, tenant, "$tenant/notes/wire", proof) { ticket -> JSONObject(call("/wire-half", JSONObject().put("ticket", ticket))) }
+        return WireKeys(Notes.wireKeyFromHalves(halves.enclaveHalfHex, halves.raHalfHex))
     }
 
     /** The person's receive address; `enrollment` is a [ScopeAttestation] for [Notes.receiveScope] and keys.addressPubHex. */

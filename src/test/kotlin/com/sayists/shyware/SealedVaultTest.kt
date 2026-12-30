@@ -27,10 +27,26 @@ class SealedVaultTest {
     }
 
     @Test fun sealMessageMatchesTheServer() {
-        assertEquals("1985b22a53027380165c10a1b9630bd499a2249a3f86a7c5deab4480c9a8fb96",
-            hex(SealedVault.sealMessage("browser", "shybrowser-demo", "vault-1", 1798636000, vault, "ab".repeat(32))))
-        assertEquals("697eca714db102b5b0fd2032bb9733a4e23d0d7d1ff6988c1bc7a8f17414fc27",
-            hex(SealedVault.sealMessage("browser", "shybrowser-demo", "vault-1", 1798636000, vault, null)))
+        assertEquals("3e640833de1d8e6a38c4d3f9a58ab7d3d7cc027df50b4ba98f2ead1a610b5cc2",
+            hex(SealedVault.sealMessage("browser", "shybrowser-demo", "vault-1", 1798636000, "cd".repeat(32), "ab".repeat(32))))
+        assertEquals("0e5614f4b0c4a0fa7ea1a24f77ab8784bf346a83d7bdc7a44de684137cd71d71",
+            hex(SealedVault.sealMessage("browser", "shybrowser-demo", "vault-1", 1798636000, "cd".repeat(32), null)))
+    }
+
+    @Test fun splitSealKeyOpensWhatTheWebSealed() {
+        val key = SplitKey.keyFromHalves(SplitKey.STORE_SEAL_LABEL, SplitKey.Halves("07".repeat(32), "09".repeat(32)))
+        assertEquals("aec6399a8e2549a48d5b803ba70d1a49dfe9142d2c88497ab6c39abc2a563bee", hex(key))
+        assertEquals("shybrowser-demo/store/vault-1/seal", SplitKey.storeSealScope("shybrowser-demo", "vault-1"))
+        val web = "ElxqaYDr/6q5XEqpYZhjR4Ln0Pu9dsOztbgWBsS4sAG8w7CuQ7ojcZItatX0D16fVLddJw8stA=="
+        assertEquals("be9d56389a0567fe5b32b6621281bd02bf6dd8340073055151904a27c6d46c06", SealedVault.commitmentOfSealed(web))
+        val opened = SealedVault.openVault(key, "shybrowser-demo/store/vault-1", web)
+        assertEquals("Zoë", opened.getString("name"))
+        assertEquals("x", opened.getJSONArray("n").getString(1))
+        // Bound to the key and the scope; a phone-sealed vault opens again.
+        assertTrue(runCatching { SealedVault.openVault(ByteArray(32), "shybrowser-demo/store/vault-1", web) }.isFailure)
+        assertTrue(runCatching { SealedVault.openVault(key, "shybrowser-demo/store/other", web) }.isFailure)
+        val again = SealedVault.sealVault(key, "shybrowser-demo/store/vault-1", vault)
+        assertEquals(SealedProgram.canonicalValue(vault), SealedProgram.canonicalValue(SealedVault.openVault(key, "shybrowser-demo/store/vault-1", again)))
     }
 
     @Test fun ownerHashAndKeyMessageMatch() {
