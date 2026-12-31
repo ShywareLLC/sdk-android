@@ -260,7 +260,7 @@ class SealedVault(
     }
 
     companion object {
-        private fun now() = System.currentTimeMillis() / 1000
+        fun now() = System.currentTimeMillis() / 1000
         private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
         private fun sha256(s: String) = MessageDigest.getInstance("SHA-256").digest(s.toByteArray(Charsets.UTF_8))
 
@@ -367,6 +367,19 @@ class SealedVault(
             if (!Regex("^[0-9a-f]{64}$").matches(k)) throw SealedVaultException(0, "not_openable", "This grant was not sealed to this key")
             return unhex(k)
         }
+        /** web grants.directoryMessage: what a grantee's directory owner key signs to publish its key. */
+        fun directoryMessage(scope: String, kemPubHex: String, ownerPubHex: String, timestamp: Long) =
+            sha256("shyware-grant-directory-v1\u0000$scope\u0000$kemPubHex\u0000$ownerPubHex\u0000$timestamp")
+        /**
+         * A grantee's directory keys from its own key (web sealedVault recipientKeys): the ML-KEM-768 key
+         * grants are sealed to, the ML-DSA-65 key that signs directory and access requests, the address.
+         */
+        class RecipientKeys(val kem: MailKeys, val owner: VoterKey) {
+            val ownerPubHex: String get() = owner.publicKeyHex
+            val address: String get() = addressOf(kem.kemPubHex)
+        }
+        fun recipientKeys(sealKey: ByteArray) = RecipientKeys(MailKeys(sha512("shyware-store-recipient-kem-v1\u0000", sealKey)),
+            VoterKey.fromSeedHex(hex(sha512("shyware-store-recipient-owner-v1\u0000", sealKey).copyOf(32))))
         fun revokeMessage(scope: String, grantId: String, timestamp: Long) = sha256("shyware-grant-revoke-v1\u0000$scope\u0000$grantId\u0000$timestamp")
         fun accessMessage(scope: String, address: String, timestamp: Long) = sha256("shyware-grant-access-v1\u0000$scope\u0000$address\u0000$timestamp")
         fun answerMessage(scope: String, itemId: String, sealed: String, timestamp: Long) =

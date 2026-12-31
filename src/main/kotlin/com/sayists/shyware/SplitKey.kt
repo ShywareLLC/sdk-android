@@ -55,6 +55,24 @@ object SplitKey {
         return Halves(half, openRaHalf(raHalf(ticket), seed, tenant, ticket.getString("person")))
     }
 
+    /**
+     * The key for [scope], its RA half fetched from [raHalfUrl] (a consumer's mountWireHalfRoute, no
+     * sign-in), as web splitKeyFor. [enclaveHttp] must seal gateBase's requests ([EnclaveTransport.sealing]).
+     */
+    suspend fun keyFor(enclaveHttp: OkHttpClient, http: OkHttpClient, gateBase: String, raHalfUrl: String, ledger: String, tenant: String,
+                       scope: String, proof: Map<String, Any>, label: String = STORE_SEAL_LABEL): ByteArray =
+        keyFromHalves(label, fetchHalves(enclaveHttp, gateBase, ledger, tenant, scope, proof) { ticket ->
+            val (status, out) = postJson(http, raHalfUrl, mapOf("ticket" to ticket))
+            if (status !in 200..299) throw refusal(status, out, "RA HTTP $status")
+            out
+        })
+
+    /** A Didit tenant's proof for one split-key request: this device's credential over a fresh ML-DSA-65 key (kept nowhere) and the scope. */
+    fun diditProof(device: DiditDevice, scope: String): Map<String, Any> {
+        val pub = TenantEnrollment.newDeviceKey().publicHex
+        return TenantEnrollment.deviceProof(device, pub, scope) + mapOf("voter_pub_key" to pub)
+    }
+
     /** Opens the RA's half sealed to a one-time ML-KEM-768 key (64-byte seed). */
     internal fun openRaHalf(sealed: JSONObject, oneTimeSeed: ByteArray, tenant: String, person: String): String {
         val dec = Base64.getDecoder()
