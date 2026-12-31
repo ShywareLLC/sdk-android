@@ -1,6 +1,9 @@
 package com.sayists.shyware
 
 import android.app.Activity
+import android.app.Application
+import android.content.Context
+import android.os.Bundle
 import androidx.credentials.CreateCredentialResponse
 import androidx.credentials.CreatePublicKeyCredentialRequest
 import androidx.credentials.CreatePublicKeyCredentialResponse
@@ -17,6 +20,7 @@ import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.params.HKDFParameters
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -155,6 +159,12 @@ class PasskeyFactor(private val passkeys: PasskeyPrf) {
     companion object {
         /** The platform's passkeys (Credential Manager) for [rpId]; [activity] gives the current activity for the prompt. */
         fun platform(rpId: String, rpName: String = rpId, activity: () -> Activity) = PasskeyFactor(PlatformPasskeys(rpId, rpName, activity))
+
+        /** The platform's passkeys for [rpId], prompting over whichever of the app's activities is in front. */
+        fun platform(rpId: String, rpName: String, context: Context): PasskeyFactor {
+            FrontActivity.install(context)
+            return platform(rpId, rpName) { FrontActivity.current() }
+        }
     }
 }
 
@@ -198,4 +208,26 @@ class PlatformPasskeys(private val rpId: String, private val rpName: String = rp
         val first = prf?.optJSONObject("results")?.optString("first").orEmpty()
         return json.optString("rawId").ifEmpty { json.getString("id") } to first.ifEmpty { null }?.let { Base64.getUrlDecoder().decode(it) }
     }
+}
+
+/** The app's activity in front, for the passkey prompt (registered once per process). */
+internal object FrontActivity : Application.ActivityLifecycleCallbacks {
+    @Volatile private var front: WeakReference<Activity>? = null
+    private var installed = false
+
+    fun install(context: Context) = synchronized(this) {
+        if (context is Activity) front = WeakReference(context)
+        if (!installed) { (context.applicationContext as? Application)?.registerActivityLifecycleCallbacks(this); installed = true }
+    }
+
+    fun current(): Activity = front?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+        ?: throw OwnerFactorException("no_activity", "Open the app to use your passkey")
+
+    override fun onActivityResumed(activity: Activity) { front = WeakReference(activity) }
+    override fun onActivityDestroyed(activity: Activity) { if (front?.get() === activity) front = null }
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+    override fun onActivityStarted(activity: Activity) {}
+    override fun onActivityPaused(activity: Activity) {}
+    override fun onActivityStopped(activity: Activity) {}
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
 }
