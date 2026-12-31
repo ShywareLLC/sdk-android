@@ -82,13 +82,30 @@ class SealedVault(
 
     /** The account's vault, or null when it has saved nothing yet. */
     suspend fun load(): JSONObject? {
+        recipientNotice = null
+        var commitment: String? = null
         val v = lock.withLock {
-            takeOver() ?: return@withLock null
+            commitment = takeOver() ?: return@withLock null
             opened(call("open", signed("open")))
         }
-        if (v != null && resealed) { resealed = false; save(v) } // now under the owner factor
+        if (v != null && resealed) { resealed = false; save(v); return v } // now under the owner factor (and granted)
+        val c = commitment
+        if (recipient && v != null && c != null) recipientNotice = lock.withLock { if (item == null) null else regrant(c) }
         return v
     }
+
+    /** Recipient class, after load() (web recipientNotice); null when the recipient's grant was already current. */
+    enum class RecipientNotice {
+        /** The recipient changed its key since the last save; this load granted the entry to the new key. */
+        RESHARED,
+        /** That grant couldn't be made: the recipient can't read the entry until the account saves it again. */
+        SAVE_AGAIN,
+    }
+    @Volatile var recipientNotice: RecipientNotice? = null
+        private set
+
+    private suspend fun regrant(commitment: String): RecipientNotice? =
+        try { if (grantRecipient(commitment)) null else RecipientNotice.RESHARED } catch (e: Exception) { RecipientNotice.SAVE_AGAIN }
 
     /** Adds another passkey (another ecosystem's) for this account's owner factor; its credential id. */
     suspend fun addPasskey(): String {
@@ -201,9 +218,9 @@ class SealedVault(
     }
 
     /** Grants the recipient this thread (the server keeps one live grant per item and grantee). */
-    private suspend fun grantRecipient(commitment: String) {
+    private suspend fun grantRecipient(commitment: String): Boolean {
         val grant = makeGrant(keyOf(), scope, item!!, recipientKem(), GRANT_PURPOSE)
-        call("grants", JSONObject().put("grant", grant).put("content_commitment", commitment))
+        return call("grants", JSONObject().put("grant", grant).put("content_commitment", commitment)).optBoolean("already")
     }
 
     private suspend fun token(): String = idToken() ?: throw SealedVaultException(401, "signed_out", "Sign in first.")
