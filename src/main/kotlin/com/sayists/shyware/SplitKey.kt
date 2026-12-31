@@ -18,6 +18,7 @@ import java.util.Base64
  *  2. The RA (its server's /wire-half, no sign-in) checks the ticket and returns its half sealed to
  *     that one-time key.
  *  3. key = sha256(label || enclave half || RA half).
+ *  4. With a passkey factor ([OwnerFactor]): owner key = sha256("shyware-owner-key-v1\0" || key || F).
  *
  * Scopes: "<tenant>/notes/wire" (a person's wire key, [NotesClient]) and
  * "<tenant>/store/<bucket>/seal" (a store's default sealer, [SealedVault]).
@@ -29,7 +30,27 @@ object SplitKey {
 
     fun storeSealScope(tenant: String, bucket: String) = "$tenant/store/$bucket/seal"
 
-    class Halves(val enclaveHalfHex: String, val raHalfHex: String)
+    /** Both halves, the enclave's ticket (it names the person's pseudonym) and the owner-factor wraps the RA keeps. */
+    class Halves(val enclaveHalfHex: String, val raHalfHex: String, val ticket: JSONObject = JSONObject(), val factorWraps: List<OwnerFactor.Wrap> = emptyList())
+
+    /** The owner key and the split key it extends (web ownerKeysFor). */
+    class OwnerKeys(val key: ByteArray, val splitKey: ByteArray)
+
+    /**
+     * The owner key for [scope]: the split key, plus the passkey factor when [factor] is given. post sends a
+     * JSON body to the RA ([raHalfUrl] for the half, [raHalfUrl]/factor to add a wrap).
+     */
+    suspend fun ownerKeys(enclaveHttp: OkHttpClient, gateBase: String, raHalfUrl: String, ledger: String, tenant: String, scope: String,
+                          proof: Map<String, Any>, factor: PasskeyFactor?, label: String = STORE_SEAL_LABEL,
+                          post: suspend (String, JSONObject) -> JSONObject): OwnerKeys {
+        val halves = fetchHalves(enclaveHttp, gateBase, ledger, tenant, scope, proof) { ticket -> post(raHalfUrl, JSONObject().put("ticket", ticket)) }
+        val split = keyFromHalves(label, halves)
+        factor ?: return OwnerKeys(split, split)
+        val f = factor.unlock(tenant, halves.ticket.getString("person"), halves.factorWraps) { w ->
+            post("$raHalfUrl/factor", JSONObject().put("ticket", JSONObject(halves.ticket.toString())).put("cred", w.cred).put("wrap", w.wrap))
+        }
+        return OwnerKeys(OwnerFactor.ownerKey(split, f), split)
+    }
 
     /** sha256(label || enclave half || RA half). */
     fun keyFromHalves(label: String, h: Halves): ByteArray {
@@ -52,7 +73,8 @@ object SplitKey {
         val half = out.optString("half"); val ticket = out.optJSONObject("ticket") ?: JSONObject()
         if (half.hexToBytes()?.size != 32 || ticket.optString("tenant") != tenant || ticket.optString("kem_pub") != kemPub || ticket.optString("person").hexToBytes()?.size != 32)
             throw EnrollmentRefusal(status, null, "unexpected split key response")
-        return Halves(half, openRaHalf(raHalf(ticket), seed, tenant, ticket.getString("person")))
+        val sealed = raHalf(ticket)
+        return Halves(half, openRaHalf(sealed, seed, tenant, ticket.getString("person")), ticket, OwnerFactor.wrapsIn(sealed))
     }
 
     /**

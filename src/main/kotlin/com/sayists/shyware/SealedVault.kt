@@ -55,6 +55,13 @@ class SealedVault(
     private val waitMs: Long = 1500,
     /** The recipient class: entries are sealed to the recipient's key (Informant's desk). */
     private val recipient: Boolean = false,
+    /**
+     * The owner factor ([PasskeyFactor.platform] for the site's apex), as on the web: the key becomes
+     * sha256(label || split key || F), F wrapped per passkey at the RA, so an enclave and an RA together
+     * still can't read the vault. A vault sealed before the factor opens with the split key once and is
+     * re-sealed with the factor.
+     */
+    private val factor: PasskeyFactor? = null,
 ) {
     val scope = "$tenant/store/$bucket"
     private val root = apiBase.trimEnd('/') + "/api"
@@ -62,6 +69,8 @@ class SealedVault(
     private val gate = gateBase
     private val enclaveHttp by lazy { EnclaveTransport.sealing(http, gateBase, ohttpKeyConfigsHex) }
     private var sealKey: ByteArray? = null
+    private var splitOnly: ByteArray? = null
+    private var resealed = false
     private val submitter = TwoListSubmitter("$root/ledger", "store", http)
     private val lock = Mutex()
     private val jsonType = "application/json".toMediaType()
@@ -72,9 +81,20 @@ class SealedVault(
     private var item: Item? = null
 
     /** The account's vault, or null when it has saved nothing yet. */
-    suspend fun load(): JSONObject? = lock.withLock {
-        takeOver() ?: return@withLock null
-        opened(call("open", signed("open")))
+    suspend fun load(): JSONObject? {
+        val v = lock.withLock {
+            takeOver() ?: return@withLock null
+            opened(call("open", signed("open")))
+        }
+        if (v != null && resealed) { resealed = false; save(v) } // now under the owner factor
+        return v
+    }
+
+    /** Adds another passkey (another ecosystem's) for this account's owner factor; its credential id. */
+    suspend fun addPasskey(): String {
+        val f = factor ?: throw SealedVaultException(0, null, "This vault has no owner factor")
+        lock.withLock { keyOf() } // unlocks, with a fresh ticket for the new wrap
+        return f.addPasskey()
     }
 
     /** The vault this run's key owns now, without taking anything over (null: this key holds no entry). */
@@ -141,21 +161,30 @@ class SealedVault(
     }
 
     /** Forgets this run's key (sign-out). */
-    suspend fun forget() = lock.withLock { device = null; owns = false; sealKey = null; item = null }
+    suspend fun forget() { lock.withLock { device = null; owns = false; sealKey = null; splitOnly = null; item = null }; factor?.forget() }
 
     // -- internals --
 
-    /** The account's seal key from the enclave's half and the RA's. */
-    private suspend fun keyOf(): ByteArray = sealKey ?: SplitKey.keyFromHalves(SplitKey.STORE_SEAL_LABEL,
-        SplitKey.fetchHalves(enclaveHttp, gate, ledger, tenant, SplitKey.storeSealScope(tenant, bucket), mapOf("id_token" to token())) { ticket ->
-            post("$root/ledger/wire-half", JSONObject().put("ticket", ticket))
-        }).also { sealKey = it }
+    /** The account's seal key from the enclave's half and the RA's (and the owner factor, when set). */
+    private suspend fun keyOf(): ByteArray = sealKey ?: SplitKey.ownerKeys(enclaveHttp, gate, "$root/ledger/wire-half", ledger, tenant,
+        SplitKey.storeSealScope(tenant, bucket), mapOf("id_token" to token()), factor) { url, body -> post(url, body) }
+        .also { k -> splitOnly = if (k.key.contentEquals(k.splitKey)) null else k.splitKey }.key.also { sealKey = it }
 
     private suspend fun opened(out: JSONObject): JSONObject? = out.optString("sealed").ifEmpty { null }?.let { sealed ->
-        if (!recipient) return@let openVault(keyOf(), scope, sealed)
-        val own = openOwnItem(keyOf(), scope, sealed)
+        val key = keyOf()
+        try { openWith(key, sealed) } catch (e: SealedVaultException) {
+            // Sealed before the owner factor: opens with the split key alone, and the next save re-seals it.
+            val old = splitOnly
+            if (e.code != "not_openable" || old == null) throw e
+            openWith(old, sealed).also { resealed = true }
+        }
+    }
+
+    private fun openWith(key: ByteArray, sealed: String): JSONObject {
+        if (!recipient) return openVault(key, scope, sealed)
+        val own = openOwnItem(key, scope, sealed)
         item = own.item
-        own.entry
+        return own.entry
     }
 
     private suspend fun recipientKem(): String {

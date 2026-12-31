@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.sayists.shyware"
-version = "0.4.58"
+version = "0.4.59"
 
 android {
     namespace = "com.sayists.shyware"
@@ -46,6 +46,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.google.android.play:integrity:1.7.0")
     implementation("androidx.security:security-crypto:1.1.0")
+    // Passkeys with the WebAuthn prf extension (OwnerFactor's PlatformPasskeys).
+    implementation("androidx.credentials:credentials:1.5.0")
+    implementation("androidx.credentials:credentials-play-services-auth:1.5.0")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     // ML-DSA-65 ballot and device keys (FIPS 204), and HPKE for Oblivious HTTP.
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
