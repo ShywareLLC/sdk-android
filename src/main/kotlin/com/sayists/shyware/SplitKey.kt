@@ -79,15 +79,15 @@ object SplitKey {
 
     /**
      * The key for [scope], its RA half fetched from [raHalfUrl] (a consumer's mountWireHalfRoute, no
-     * sign-in), as web splitKeyFor. [enclaveHttp] must seal gateBase's requests ([EnclaveTransport.sealing]).
+     * sign-in), as web splitKeyFor; with [factor], the owner key (split key + passkey part). [enclaveHttp] must seal gateBase's requests ([EnclaveTransport.sealing]).
      */
     suspend fun keyFor(enclaveHttp: OkHttpClient, http: OkHttpClient, gateBase: String, raHalfUrl: String, ledger: String, tenant: String,
-                       scope: String, proof: Map<String, Any>, label: String = STORE_SEAL_LABEL): ByteArray =
-        keyFromHalves(label, fetchHalves(enclaveHttp, gateBase, ledger, tenant, scope, proof) { ticket ->
-            val (status, out) = postJson(http, raHalfUrl, mapOf("ticket" to ticket))
+                       scope: String, proof: Map<String, Any>, label: String = STORE_SEAL_LABEL, factor: PasskeyFactor? = null): ByteArray =
+        ownerKeys(enclaveHttp, gateBase, raHalfUrl, ledger, tenant, scope, proof, factor, label) { url, body ->
+            val (status, out) = postJson(http, url, body.keys().asSequence().associateWith { body.get(it) })
             if (status !in 200..299) throw refusal(status, out, "RA HTTP $status")
             out
-        })
+        }.key
 
     /** A Didit tenant's proof for one split-key request: this device's credential over a fresh ML-DSA-65 key (kept nowhere) and the scope. */
     fun diditProof(device: DiditDevice, scope: String): Map<String, Any> {
