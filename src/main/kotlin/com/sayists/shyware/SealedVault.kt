@@ -33,10 +33,11 @@ import java.util.Base64
  *   vault.save(v)  -> the new content commitment
  *   vault.erase()  -> drops the vault and withdraws the entry
  *
- * The recipient class (recipient = true; the server mounts sealedVault's recipient): each save is
- * sealed to the recipient's public key from the ledger's key directory (GET recipient), with a copy
- * under the account's split key so it can re-read what it sent, and a reply key the account
- * re-derives from the same split key. [replies] opens the recipient's answers. Same bytes as web.
+ * The recipient class (recipient = true; the server mounts sealedVault's recipient): the entry is
+ * one sealed item (web clients/grants) under its own item key. The account reaches that key by a
+ * wrap under its split key; the recipient (an address in the ledger's key directory) by a grant
+ * this phone signs. One copy; [replies] opens the recipient's answers, sealed under the same item
+ * key. Same bytes as web.
  */
 class SealedVault(
     val tenant: String,
@@ -68,6 +69,7 @@ class SealedVault(
     private class Device(val key: VoterKey, val enrollment: ScopeAttestation)
     private var device: Device? = null
     private var owns = false
+    private var item: Item? = null
 
     /** The account's vault, or null when it has saved nothing yet. */
     suspend fun load(): JSONObject? = lock.withLock {
@@ -85,7 +87,7 @@ class SealedVault(
     suspend fun save(vault: JSONObject): String = lock.withLock {
         val d = enrolled()
         val previous = if (owns) commitmentOf(ownEntry(d)) else takeOver()
-        val sealed = sealedFor(vault)
+        val sealed = sealedFor(vault, previous)
         val ts = now()
         val sig = d.key.sign(sealMessage(domain, tenant, bucket, ts, commitmentOfSealed(sealed), previous))
         val body = JSONObject().put("sealed", sealed).put("device_pub_key", d.key.publicKeyHex)
@@ -99,6 +101,7 @@ class SealedVault(
         submitter.submit(env.envelope)
         published(d, env.submissionId)
         owns = true
+        if (recipient) grantRecipient(commitment)
         commitment
     }
 
@@ -106,8 +109,8 @@ class SealedVault(
     suspend fun erase(): Boolean = lock.withLock {
         if (takeOver() == null && !owns) return@withLock false
         val d = enrolled()
-        val tag = if (recipient) replyKeys(keyOf()).tag else null
-        call("erase", signed(if (tag != null) "erase:$tag" else "erase").also { b -> tag?.let { b.put("tag", it) } })
+        call("erase", signed("erase"))
+        item = null
         ownEntry(d)?.let { own ->
             val env = MessengerCrypto.twoListEnvelope("withdraw", scope, bucket, d.key, d.enrollment, beacon(), oldSubmissionId = own.getString("submission_id"))
             submitter.submit(env.envelope)
@@ -123,17 +126,22 @@ class SealedVault(
     /** The recipient's answers to this account (recipient class), opened here. */
     suspend fun replies(): List<Reply> = lock.withLock {
         check(recipient) { "replies are for the recipient class" }
-        val keys = replyKeys(keyOf())
-        val list = get("$root/$items/replies/${keys.tag}").optJSONArray("replies") ?: JSONArray()
+        val it = item ?: run {
+            takeOver() ?: return@withLock emptyList()
+            opened(call("open", signed("open")))
+            item
+        } ?: return@withLock emptyList()
+        val list = get("$root/$items/answers/${it.id}").optJSONArray("answers") ?: JSONArray()
         (0 until list.length()).mapNotNull { i ->
             val r = list.getJSONObject(i)
-            val m = unpack(r.optString("sealed"), REPLY_CONTRACT)?.optJSONObject("to")?.let { openMail(keys.keys, replyScope(scope, keys.tag), it) }
-            m?.let { Reply(r.optString("id"), it.getString("text"), it.optString("at").ifEmpty { r.optString("at") }) }
+            runCatching { openVault(it.key, answerScope(scope, it.id), r.optString("sealed")) }.getOrNull()
+                ?.takeIf { m -> m.opt("text") is String }
+                ?.let { m -> Reply(r.optString("id"), m.getString("text"), m.optString("at").ifEmpty { r.optString("at") }) }
         }
     }
 
     /** Forgets this run's key (sign-out). */
-    suspend fun forget() = lock.withLock { device = null; owns = false; sealKey = null }
+    suspend fun forget() = lock.withLock { device = null; owns = false; sealKey = null; item = null }
 
     // -- internals --
 
@@ -145,16 +153,28 @@ class SealedVault(
 
     private suspend fun opened(out: JSONObject): JSONObject? = out.optString("sealed").ifEmpty { null }?.let { sealed ->
         if (!recipient) return@let openVault(keyOf(), scope, sealed)
-        val self = unpack(sealed, RECIPIENT_CONTRACT)?.optString("self")?.ifEmpty { null }
-            ?: throw SealedVaultException(0, "not_openable", "This entry was not sealed for the recipient")
-        openVault(keyOf(), scope, self)
+        val own = openOwnItem(keyOf(), scope, sealed)
+        item = own.item
+        own.entry
     }
 
-    private suspend fun sealedFor(vault: JSONObject): String {
-        if (!recipient) return sealVault(keyOf(), scope, vault)
+    private suspend fun recipientKem(): String {
         val kemPub = get("$root/$items/recipient").optString("kem_pub")
         if (!Regex("^[0-9a-f]{2368}$").matches(kemPub)) throw SealedVaultException(404, "no_recipient", "The recipient has no key yet")
-        return sealForRecipient(keyOf(), kemPub, scope, vault)
+        return kemPub
+    }
+
+    private suspend fun sealedFor(vault: JSONObject, previous: String?): String {
+        if (!recipient) return sealVault(keyOf(), scope, vault)
+        recipientKem()
+        val it = item ?: run { if (previous != null) opened(call("open", signed("open"))); item } ?: newItem().also { item = it }
+        return sealItem(keyOf(), scope, it, vault)
+    }
+
+    /** Grants the recipient this thread (the server keeps one live grant per item and grantee). */
+    private suspend fun grantRecipient(commitment: String) {
+        val grant = makeGrant(keyOf(), scope, item!!, recipientKem(), GRANT_PURPOSE)
+        call("grants", JSONObject().put("grant", grant).put("content_commitment", commitment))
     }
 
     private suspend fun token(): String = idToken() ?: throw SealedVaultException(401, "signed_out", "Sign in first.")
@@ -277,9 +297,10 @@ class SealedVault(
             return JSONObject(String(plain, Charsets.UTF_8))
         }
 
-        const val RECIPIENT_CONTRACT = "shystore-recipient-v1"
-        const val REPLY_CONTRACT = "shystore-reply-v1"
+        const val ITEM_CONTRACT = "shystore-item-v1"
+        const val GRANT_CONTRACT = "shyware-grant-v1"
         const val MAIL_CONTRACT = "shymail-v1"
+        private const val GRANT_PURPOSE = "recipient"
 
         /** An ML-KEM-768 key from its 64-byte seed (d || z), as web mailKeysFromSeed. */
         class MailKeys(seed: ByteArray) {
@@ -288,18 +309,68 @@ class SealedVault(
             val kemPubHex: String = kem.publicKey.joinToString("") { "%02x".format(it) }
             fun decapsulate(cipherText: ByteArray): ByteArray = org.bouncycastle.crypto.kems.MLKEMExtractor(kem).extractSecret(cipherText)
         }
-        class ReplyKeys(val keys: MailKeys, val tag: String)
+        /** A sealed item's id and key (web grants newItem). */
+        class Item(val id: String, val key: ByteArray)
+        class OwnItem(val item: Item, val entry: JSONObject)
 
         private fun sha512(label: String, key: ByteArray) = MessageDigest.getInstance("SHA-512").digest(label.toByteArray(Charsets.UTF_8) + key)
         private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
         private fun unhex(s: String) = ByteArray(s.length / 2) { s.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
 
-        /** The account's reply key from its split seal key; tag = sha256(its public key). Same as web replyKeys. */
-        fun replyKeys(sealKey: ByteArray): ReplyKeys {
-            val keys = MailKeys(sha512("shyware-store-reply-kem-v1\u0000", sealKey))
-            return ReplyKeys(keys, hex(MessageDigest.getInstance("SHA-256").digest(unhex(keys.kemPubHex))))
+        private fun sha256Hex(b: ByteArray) = hex(MessageDigest.getInstance("SHA-256").digest(b))
+        private fun randomBytes(n: Int) = ByteArray(n).also { java.security.SecureRandom().nextBytes(it) }
+
+        /** web grants.grantSigner: the owner's grant-signing key, from its own key. */
+        fun grantSigner(ownerKey: ByteArray): VoterKey = VoterKey.fromSeedHex(hex(sha512("shyware-grant-signer-v1\u0000", ownerKey).copyOf(32)))
+        /** web grants.addressOf: sha256 of the ML-KEM-768 public key, hex. */
+        fun addressOf(kemPubHex: String) = sha256Hex(unhex(kemPubHex))
+        fun itemScope(scope: String) = "$scope/item"
+        fun itemKeyScope(scope: String, itemId: String) = "$scope/item-key/$itemId"
+        fun grantScope(scope: String, itemId: String) = "$scope/grant/$itemId"
+        fun answerScope(scope: String, itemId: String) = "$scope/answer/$itemId"
+        fun newItem() = Item(hex(randomBytes(32)), randomBytes(32))
+
+        /** web grants.sealItem: the entry sealed once, its key wrapped for the owner, the signer named. */
+        fun sealItem(ownerKey: ByteArray, scope: String, item: Item, entry: JSONObject): String {
+            val body = JSONObject().put("v", ITEM_CONTRACT).put("item_id", item.id).put("signer", grantSigner(ownerKey).publicKeyHex)
+                .put("ct", sealVault(item.key, itemScope(scope), entry))
+                .put("key", sealVault(ownerKey, itemKeyScope(scope, item.id), JSONObject().put("item_key", hex(item.key))))
+            return b64(body.toString().toByteArray(Charsets.UTF_8))
         }
-        fun replyScope(vaultScope: String, tag: String) = "$vaultScope/reply/$tag"
+        /** web grants.itemOf: the item's outer fields, or null. */
+        fun itemOf(sealed: String): JSONObject? = runCatching { JSONObject(String(Base64.getDecoder().decode(sealed), Charsets.UTF_8)) }.getOrNull()
+            ?.takeIf { it.optString("v") == ITEM_CONTRACT && Regex("^[0-9a-f]{64}$").matches(it.optString("item_id")) }
+        /** web grants.openOwnItem. */
+        fun openOwnItem(ownerKey: ByteArray, scope: String, sealed: String): OwnItem {
+            val o = itemOf(sealed) ?: throw SealedVaultException(0, "not_openable", "This entry is not a sealed item")
+            val id = o.getString("item_id")
+            val key = unhex(openVault(ownerKey, itemKeyScope(scope, id), o.getString("key")).getString("item_key"))
+            return OwnItem(Item(id, key), openVault(key, itemScope(scope), o.getString("ct")))
+        }
+
+        /** web grants.grantMessage: the bytes a grant's signature covers. */
+        fun grantMessage(g: JSONObject): ByteArray = sha256(listOf(GRANT_CONTRACT, g.getString("grant_id"), g.getString("scope"), g.getString("item_id"),
+            g.getString("grantee"), g.getString("purpose"), g.getLong("issued_at").toString(), sha256Hex(g.getString("wrap").toByteArray(Charsets.UTF_8))).joinToString("\u0000"))
+        /** web grants.makeGrant: the item granted to the holder of granteeKemPubHex. */
+        fun makeGrant(ownerKey: ByteArray, scope: String, item: Item, granteeKemPubHex: String, purpose: String, issuedAt: Long = now()): JSONObject {
+            val signer = grantSigner(ownerKey)
+            val wrap = b64(sealMail(granteeKemPubHex, grantScope(scope, item.id), JSONObject().put("text", hex(item.key))).toString().toByteArray(Charsets.UTF_8))
+            val g = JSONObject().put("v", GRANT_CONTRACT).put("grant_id", hex(randomBytes(16))).put("scope", scope).put("item_id", item.id)
+                .put("grantee", addressOf(granteeKemPubHex)).put("purpose", purpose.take(80)).put("issued_at", issuedAt).put("wrap", wrap).put("signer", signer.publicKeyHex)
+            return g.put("sig", b64(signer.sign(grantMessage(g))))
+        }
+        /** web grants.openGrant: the item key, with the grantee's directory keys. */
+        fun openGrant(keys: MailKeys, g: JSONObject): ByteArray {
+            val payload = runCatching { JSONObject(String(Base64.getDecoder().decode(g.getString("wrap")), Charsets.UTF_8)) }.getOrNull()
+            val m = payload?.let { openMail(keys, grantScope(g.getString("scope"), g.getString("item_id")), it) }
+            val k = m?.optString("text").orEmpty()
+            if (!Regex("^[0-9a-f]{64}$").matches(k)) throw SealedVaultException(0, "not_openable", "This grant was not sealed to this key")
+            return unhex(k)
+        }
+        fun revokeMessage(scope: String, grantId: String, timestamp: Long) = sha256("shyware-grant-revoke-v1\u0000$scope\u0000$grantId\u0000$timestamp")
+        fun accessMessage(scope: String, address: String, timestamp: Long) = sha256("shyware-grant-access-v1\u0000$scope\u0000$address\u0000$timestamp")
+        fun answerMessage(scope: String, itemId: String, sealed: String, timestamp: Long) =
+            sha256("shyware-grant-answer-v1\u0000$scope\u0000$itemId\u0000${sha256Hex(sealed.toByteArray(Charsets.UTF_8))}\u0000$timestamp")
 
         private fun mailKey(secret: ByteArray, scope: String): javax.crypto.spec.SecretKeySpec {
             val out = ByteArray(32)
@@ -331,16 +402,6 @@ class SealedVault(
             c.updateAAD(scope.toByteArray(Charsets.UTF_8))
             JSONObject(String(c.doFinal(d.decode(payload.getString("ct"))), Charsets.UTF_8)).takeIf { it.opt("text") is String }
         }.getOrNull()
-
-        /** web sealForRecipient: sealed to the recipient, a copy under the account's split key, and the reply key inside. */
-        fun sealForRecipient(sealKey: ByteArray, recipientKemPubHex: String, scope: String, entry: JSONObject): String {
-            val message = JSONObject(entry.toString()).put("text", entry.optString("text")).put("reply_kem_pub", replyKeys(sealKey).keys.kemPubHex)
-            val packed = JSONObject().put("v", RECIPIENT_CONTRACT).put("to", sealMail(recipientKemPubHex, scope, message)).put("self", sealVault(sealKey, scope, entry))
-            return b64(packed.toString().toByteArray(Charsets.UTF_8))
-        }
-
-        private fun unpack(b64: String, v: String): JSONObject? =
-            runCatching { JSONObject(String(Base64.getDecoder().decode(b64), Charsets.UTF_8)) }.getOrNull()?.takeIf { it.optString("v") == v }
 
         /** sealedVault.keyMessage: what the key signs to open or erase. */
         fun keyMessage(domain: String, op: String, tenant: String, bucket: String, timestamp: Long) = "$domain-vault-$op-v1:$tenant:$bucket:$timestamp"
