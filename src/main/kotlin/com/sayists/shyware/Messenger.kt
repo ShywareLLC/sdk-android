@@ -138,11 +138,13 @@ class Messenger(
     private val headers: suspend () -> Map<String, String>,
     private val http: OkHttpClient = OkHttpClient(),
     writeOnly: suspend () -> Boolean = { false },
+    /** This phone as a registered device of the tenant: signs every write, registers before the first. */
+    device: TenantDevice? = null,
 ) {
     private val gate = gateBase.trimEnd('/')
     private val root = apiBase.trimEnd('/')
     /** Messages go out through the one submitter: a dispatch of kind "chat" (the ledger routes take no account headers). */
-    val submitter = TwoListSubmitter("$root/ledger", "chat", http, writeOnly = writeOnly)
+    val submitter = TwoListSubmitter("$root/ledger", "chat", http, writeOnly = writeOnly, device = device)
     private suspend fun submitEntry(envelope: JSONObject) = try { submitter.submit(envelope) } catch (e: TwoListRefusal) {
         throw MessengerException(e.status, e.code, e.body.optString("error").ifEmpty { "HTTP ${e.status}" })
     }

@@ -224,11 +224,13 @@ class CamClient(
     private val keys: ScopeKeys,
     private val http: OkHttpClient = OkHttpClient(),
     writeOnly: suspend () -> Boolean = { false },
+    /** This phone as a registered device of the tenant: signs every write, registers before the first. */
+    device: TenantDevice? = null,
 ) {
     private val root = apiBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
     /** Stream registrations go out through the one submitter: a dispatch of kind "cam". */
-    val submitter = TwoListSubmitter(root, "cam", http, writeOnly = writeOnly)
+    val submitter = TwoListSubmitter(root, "cam", http, writeOnly = writeOnly, device = device)
 
     /** A registered stream: nothing to keep but its id. */
     data class Registered(val streamId: String, val kind: String)

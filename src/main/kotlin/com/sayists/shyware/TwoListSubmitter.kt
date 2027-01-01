@@ -53,10 +53,17 @@ class TwoListSubmitter(
     /** Every kind this submitter sends, with the path a plain submit takes. Default: [core] to /submit. */
     paths: Map<String, String> = emptyMap(),
     /** Request attestation (Play Integrity) over the exact bytes sent, as an X-Attest-Token value. */
-    private val attestation: (suspend (ByteArray) -> String)? = null,
+    attestation: (suspend (ByteArray) -> String)? = null,
     /** Sees every reply body, framed or plain. */
     private val onReply: (JSONObject) -> Unit = {},
+    /**
+     * This phone as a registered device of the tenant ([TenantDevice]): its attestation
+     * signs every write, and the phone registers before its first write.
+     */
+    private val device: TenantDevice? = null,
 ) {
+    private val attestation: (suspend (ByteArray) -> String)? = attestation ?: device?.attestation
+    @Volatile private var registered = false
     private val root = ledgerBase.trimEnd('/')
     private val jsonType = "application/json".toMediaType()
     private val octets = "application/octet-stream".toMediaType()
@@ -127,6 +134,8 @@ class TwoListSubmitter(
 
     suspend fun submit(envelope: JSONObject, kind: String = core): JSONObject {
         val path = paths[kind] ?: throw IllegalArgumentException("Invalid dispatch kind")
+        // A write counts only from a registered device: register once, before the first.
+        if (device != null && !registered) { device.register(); registered = true }
         cover?.let { c ->
             val bytes = CoverTrafficAdapter.encode(kind, element(envelope), kinds)
             val digest = sha256(bytes)

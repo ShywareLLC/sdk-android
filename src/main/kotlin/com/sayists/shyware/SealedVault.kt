@@ -62,6 +62,8 @@ class SealedVault(
      * re-sealed with the factor.
      */
     private val factor: PasskeyFactor? = null,
+    /** This phone as a registered device of the tenant: signs every write, registers before the first. */
+    device: TenantDevice? = null,
 ) {
     val scope = "$tenant/store/$bucket"
     private val root = apiBase.trimEnd('/') + "/api"
@@ -71,7 +73,7 @@ class SealedVault(
     private var sealKey: ByteArray? = null
     private var splitOnly: ByteArray? = null
     private var resealed = false
-    private val submitter = TwoListSubmitter("$root/ledger", "store", http)
+    private val submitter = TwoListSubmitter("$root/ledger", "store", http, device = device)
     private val lock = Mutex()
     private val jsonType = "application/json".toMediaType()
 
