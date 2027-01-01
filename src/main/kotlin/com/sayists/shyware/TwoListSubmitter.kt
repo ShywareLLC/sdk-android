@@ -169,7 +169,8 @@ class TwoListSubmitter(
         val list = call("/web-sessions/pending", JSONObject()).optJSONArray("sessions") ?: org.json.JSONArray()
         return List(list.length()) { i ->
             list.getJSONObject(i).run {
-                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"), optString("browser_key_xwing").takeIf { it.isNotEmpty() })
+                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"), optString("browser_key_xwing").takeIf { it.isNotEmpty() },
+                    optString("commitment").takeIf { it.isNotEmpty() })
             }
         }
     }
@@ -182,13 +183,16 @@ class TwoListSubmitter(
      * (outside the restricted regions the browser may read back what it writes;
      * inside one, tunnelling or unplaced, it may only write). Throws
      * [IllegalStateException] (nothing sent) when the ledger issued no challenge.
+     * [commitment]: the pending browser's leaf when it registers as a device
+     * ([PendingBrowser.commitment]); the ledger approves that leaf only.
      */
-    suspend fun approveBrowser(sessionId: String, code: String, assess: suspend (List<String>) -> DevicePresenceVerdict): BrowserApproval {
+    suspend fun approveBrowser(sessionId: String, code: String, commitment: String? = null, assess: suspend (List<String>) -> DevicePresenceVerdict): BrowserApproval {
         val frame = presence()
         val challenge = frame.optString("presence_challenge").ifEmpty { throw IllegalStateException("This network wasn't assessed; try again on another network.") }
         val regionsJson = frame.optJSONArray("restricted_regions") ?: org.json.JSONArray()
         val regions = List(regionsJson.length()) { regionsJson.getString(it) }
         val body = JSONObject().put("session_id", sessionId).put("code", code).put("device_presence", JSONObject(assess(regions).body(challenge)))
+        if (commitment != null) body.put("commitment", commitment)
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
         // The exact bytes the attestation signs: octet-stream, forwarded untouched by the consumer's server.
         val h = headersFor(mapOf("Content-Type" to "application/octet-stream") + attestHeaders(attestation?.invoke(bytes)))

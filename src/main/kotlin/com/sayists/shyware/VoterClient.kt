@@ -21,7 +21,14 @@ data class LedgerBallot(val ballotId: String, val choices: List<String>, val vot
 
 /** A browser waiting for this app's approval. */
 /** A browser waiting for approval; a v2 browser's X-Wing key is trusted only against its QR code's commitment. */
-data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long, val browserKeyXWing: String? = null)
+/**
+ * A browser waiting for this phone's approval. `commitment`: its registry leaf
+ * when it registers as a device of the tenant (web browserDevice.js); the
+ * approval must name it. Show [commitmentLabel] beside the code, as the browser does.
+ */
+data class PendingBrowser(val sessionId: String, val createdAt: Long, val expiresAt: Long, val browserKeyXWing: String? = null, val commitment: String? = null) {
+    val commitmentLabel: String? get() = commitment?.takeIf { it.length >= 8 }?.let { "${it.take(4)} ${it.substring(4, 8)}" }
+}
 
 /** What the relay granted a browser this phone approved. */
 /** `credentialSent`: this phone's verification went with the approval (confirm with browserConfirmed). */
