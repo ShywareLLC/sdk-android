@@ -26,7 +26,10 @@ class TwoListSubmitterTest {
         val (code, text) = when {
             req.url.encodedPath.endsWith("/dispatch") -> dispatch(JSONObject(String(bytes, Charsets.UTF_8).trimEnd()))
             req.url.encodedPath.endsWith("/submit") -> 200 to """{"ok":true,"via":"submit"}"""
-            req.url.encodedPath.endsWith("/presence") -> 200 to """{"location_assessed":true,"recovery_location_allowed":true}"""
+            req.url.encodedPath.endsWith("/presence") -> 200 to """{"location_assessed":true,"recovery_location_allowed":true,"presence_challenge":"ch1","restricted_regions":["IR"]}"""
+            req.url.encodedPath.endsWith("/web-sessions/pending") -> 200 to """{"sessions":[{"session_id":"s1","created_at":1,"expires_at":301}]}"""
+            req.url.encodedPath.endsWith("/web-sessions/approve") -> 200 to """{"state":"approved","approved_until":9999999999,"write_only":false,"allowed_actions":["submit","recover"]}"""
+            req.url.encodedPath.endsWith("/web-sessions/deny") -> 200 to """{"state":"denied"}"""
             else -> 404 to "{}"
         }
         Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code).message("x")
@@ -50,6 +53,26 @@ class TwoListSubmitterTest {
         assertEquals("chat", seen!!.getString("kind"))
         assertEquals(1, seen!!.getInt("version"))
         assertEquals("submit", seen!!.getJSONObject("body").getString("op"))
+    }
+
+    @Test
+    fun anApprovalIsTheExactBytesWithThisPhonesPresenceVerdict() = runTest {
+        val sent = mutableListOf<Sent>()
+        val s = TwoListSubmitter("https://x.example/api/ledger", "store", server(sent) { 404 to "{}" })
+        assertEquals(listOf("s1"), s.pendingBrowsers().map { it.sessionId })
+        var asked: List<String>? = null
+        val approval = s.approveBrowser("s1", "42") { regions -> asked = regions; DevicePresenceVerdict.of(false, "DE", regions) }
+        assertEquals(listOf("IR"), asked)
+        assertEquals(false, approval.writeOnly)
+        assertEquals(listOf("submit", "recover"), approval.allowedActions)
+        val last = sent.last()
+        assertEquals("/api/ledger/web-sessions/approve", last.path)
+        assertTrue(last.type!!.startsWith("application/octet-stream"))
+        val body = JSONObject(String(last.bytes, Charsets.UTF_8))
+        assertEquals("42", body.getString("code"))
+        assertEquals("ch1", body.getJSONObject("device_presence").getString("challenge"))
+        s.denyBrowser("s1")
+        assertEquals("/api/ledger/web-sessions/deny", sent.last().path)
     }
 
     @Test

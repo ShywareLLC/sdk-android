@@ -158,6 +158,58 @@ class TwoListSubmitter(
 
     fun stopCoverTraffic() = synchronized(this) { cover?.stop(); cover = null }
 
+    // MARK: - Approving a browser (core api/guard/websession.go, every tenant)
+
+    /**
+     * Browsers signed in to this account that wait for this app's approval (their
+     * codes are shown only in the browser). A tenant whose manifest names its app
+     * takes a browser's write only under such an approval.
+     */
+    suspend fun pendingBrowsers(): List<PendingBrowser> {
+        val list = call("/web-sessions/pending", JSONObject()).optJSONArray("sessions") ?: org.json.JSONArray()
+        return List(list.length()) { i ->
+            list.getJSONObject(i).run {
+                PendingBrowser(getString("session_id"), getLong("created_at"), getLong("expires_at"), optString("browser_key_xwing").takeIf { it.isNotEmpty() })
+            }
+        }
+    }
+
+    /**
+     * Approves a waiting browser with the code it shows. The request carries this
+     * phone's request attestation over its exact bytes and its presence verdict
+     * ([assess], e.g. `{ DevicePresence.assess(context, it) }`) against the ledger's
+     * challenge, whatever it says: the relay decides what the approval grants
+     * (outside the restricted regions the browser may read back what it writes;
+     * inside one, tunnelling or unplaced, it may only write). Throws
+     * [IllegalStateException] (nothing sent) when the ledger issued no challenge.
+     */
+    suspend fun approveBrowser(sessionId: String, code: String, assess: suspend (List<String>) -> DevicePresenceVerdict): BrowserApproval {
+        val frame = presence()
+        val challenge = frame.optString("presence_challenge").ifEmpty { throw IllegalStateException("This network wasn't assessed; try again on another network.") }
+        val regionsJson = frame.optJSONArray("restricted_regions") ?: org.json.JSONArray()
+        val regions = List(regionsJson.length()) { regionsJson.getString(it) }
+        val body = JSONObject().put("session_id", sessionId).put("code", code).put("device_presence", JSONObject(assess(regions).body(challenge)))
+        val bytes = body.toString().toByteArray(Charsets.UTF_8)
+        // The exact bytes the attestation signs: octet-stream, forwarded untouched by the consumer's server.
+        val h = headersFor(mapOf("Content-Type" to "application/octet-stream") + attestHeaders(attestation?.invoke(bytes)))
+        val out = withContext(Dispatchers.IO) {
+            val b = Request.Builder().url("$root/web-sessions/approve").post(bytes.toRequestBody(octets))
+            h.forEach { (k, v) -> b.header(k, v) }
+            http.newCall(b.build()).execute().use { r ->
+                val o = runCatching { JSONObject(r.body?.string().orEmpty()) }.getOrNull() ?: JSONObject()
+                if (!r.isSuccessful) throw TwoListRefusal(r.code, o)
+                o
+            }
+        }
+        val actions = out.optJSONArray("allowed_actions") ?: org.json.JSONArray()
+        return BrowserApproval(out.optBoolean("write_only", true), out.optLong("approved_until"), List(actions.length()) { actions.getString(it) }, false)
+    }
+
+    /** Refuses a waiting browser. */
+    suspend fun denyBrowser(sessionId: String) {
+        call("/web-sessions/deny", JSONObject().put("session_id", sessionId))
+    }
+
     companion object {
         /** Typical standard Play Integrity token size, for decoy placeholders. */
         const val PLACEHOLDER_TOKEN_BYTES = 1100

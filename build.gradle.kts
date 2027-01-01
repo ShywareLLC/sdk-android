@@ -14,7 +14,7 @@ plugins {
 }
 
 group = "com.sayists.shyware"
-version = "0.4.64"
+version = "0.4.65"
 
 android {
     namespace = "com.sayists.shyware"
