@@ -139,12 +139,15 @@ class NotesWallet(
         } catch (e: DeviceSuspension.NotOwner) { 0 }
     }
 
-    /** Registers this phone again with a new leaf (a new device secret); it can send once the gate publishes it. */
+    /**
+     * Reinstates this phone's leaf (registry tx 19): the enclave signs after a fresh Didit scan on
+     * this phone (verify first), the tenant RA co-signs once, the server forwards it. Throws
+     * [DeviceSuspension.FreshScanRequired] without a fresh scan.
+     */
     suspend fun resumeThisDevice() = withContext(Dispatchers.IO) {
-        val k = keys ?: throw IllegalStateException("Connect first.")
-        noteDevice.forget(tenant)
+        DeviceSuspension.reinstate(gateBase, sealed, "$api$prefix/membership-reinstate", "$api/api/members/reinstate", http, ledger, tenant,
+            reinstate = listOf(thisLeaf()), proof = suspensionProof(device()))
         suspended = false
-        register(device(), k)
     }
 
     /** The person's unspent notes of the asset, found on the device. Empty before [connect]. */

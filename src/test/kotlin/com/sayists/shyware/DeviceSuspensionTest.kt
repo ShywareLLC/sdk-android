@@ -55,4 +55,14 @@ class DeviceSuspensionTest {
         assertEquals(DeviceSuspension.NotOwner::class, thrown!!::class)
         assertEquals(1, sent.size)
     }
+
+    @Test fun reinstatementBytesAreTheGatesSortedOrderWhateverTheParserDid() {
+        val leaf = "ab".repeat(32)
+        val signed = "{\"commitments\":[\"$leaf\"],\"contract\":\"shyware-membership-reinstate-v1\",\"expected_root\":\"$leaf\"}"
+        val shuffled = org.json.JSONObject().put("expected_root", leaf).put("contract", "shyware-membership-reinstate-v1").put("commitments", org.json.JSONArray(listOf(leaf)))
+        org.junit.Assert.assertEquals(signed, DeviceSuspension.reinstatementBytes(shuffled))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { DeviceSuspension.reinstatementBytes(org.json.JSONObject(signed).put("person", "x")) }
+        val body = DeviceSuspension.request("community", "oneway-wiki", listOf(leaf), null, emptyMap(), "reinstate")
+        org.junit.Assert.assertTrue(body.has("reinstate") && !body.has("suspend"))
+    }
 }
